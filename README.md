@@ -45,8 +45,12 @@ internal/
 
 ## Puesta en marcha
 
-Requisitos: solo Docker. Ni Go, ni `sqlc`, ni `migrate` hacen falta en la
-maquina — el `Makefile` los corre en contenedores.
+Para desplegar en el VPS, seguir **[DEPLOY.md](DEPLOY.md)**: cubre los dos stacks
+de punta a punta, desde un servidor recien creado hasta TLS funcionando.
+
+Para desarrollo local basta lo que sigue. Requisitos: solo Docker. Ni Go, ni
+`sqlc`, ni `migrate` hacen falta en la maquina — el `Makefile` los corre en
+contenedores.
 
 ```bash
 cp .env.example .env

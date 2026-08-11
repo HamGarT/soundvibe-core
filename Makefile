@@ -72,6 +72,10 @@ migrate-up: ## Aplica las migraciones pendientes al stack de docker compose
 migrate-down: ## Revierte la ultima migracion
 	docker compose --profile tools run --rm migrate down 1
 
+.PHONY: smoke
+smoke: ## Corre el smoke test contra los dos stacks levantados
+	@INTERNAL_API_KEY=$$(grep ^INTERNAL_API_KEY= .env | cut -d= -f2-) ./scripts/smoke-test.sh
+
 .PHONY: up
 up: ## Levanta el stack (BD + API)
 	docker compose up -d --build
