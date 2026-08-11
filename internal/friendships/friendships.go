@@ -1,0 +1,286 @@
+// Package friendships gestiona solicitudes y relaciones de amistad.
+//
+// Modelo: una fila por par de usuarios. `requester_id` es quien envio la
+// solicitud, `addressee_id` quien la recibio, y el estado avanza de 'pending' a
+// 'accepted'. Rechazar o eliminar borra la fila, de modo que el par pueda
+// volver a intentarlo mas adelante.
+package friendships
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/soundvibe/core/internal/db/sqlc"
+	"github.com/soundvibe/core/internal/httpx"
+)
+
+// Estados admitidos por la columna friendships.status.
+const (
+	StatusPending  = "pending"
+	StatusAccepted = "accepted"
+	StatusBlocked  = "blocked"
+)
+
+type Service struct {
+	q *sqlc.Queries
+}
+
+func NewService(q *sqlc.Queries) *Service {
+	return &Service{q: q}
+}
+
+// Friendship es la vista de una relacion tal como se devuelve al cliente.
+type Friendship struct {
+	ID          uuid.UUID  `json:"id"`
+	RequesterID uuid.UUID  `json:"requester_id"`
+	AddresseeID uuid.UUID  `json:"addressee_id"`
+	Status      string     `json:"status"`
+	CreatedAt   time.Time  `json:"created_at"`
+	RespondedAt *time.Time `json:"responded_at"`
+}
+
+// Friend es un amigo aceptado, con el perfil publico ya resuelto.
+type Friend struct {
+	FriendshipID uuid.UUID `json:"friendship_id"`
+	UserID       uuid.UUID `json:"user_id"`
+	Username     string    `json:"username"`
+	DisplayName  *string   `json:"display_name"`
+	AvatarURL    *string   `json:"avatar_url"`
+	FriendsSince time.Time `json:"friends_since"`
+}
+
+// PendingRequest es una solicitud recibida y todavia sin responder.
+type PendingRequest struct {
+	FriendshipID uuid.UUID `json:"friendship_id"`
+	UserID       uuid.UUID `json:"user_id"`
+	Username     string    `json:"username"`
+	DisplayName  *string   `json:"display_name"`
+	AvatarURL    *string   `json:"avatar_url"`
+	RequestedAt  time.Time `json:"requested_at"`
+}
+
+func toFriendship(f sqlc.Friendship) Friendship {
+	return Friendship{
+		ID:          f.ID,
+		RequesterID: f.RequesterID,
+		AddresseeID: f.AddresseeID,
+		Status:      f.Status,
+		CreatedAt:   f.CreatedAt,
+		RespondedAt: f.RespondedAt,
+	}
+}
+
+// CreateRequestInput es el body de POST /friendships/requests.
+type CreateRequestInput struct {
+	AddresseeID uuid.UUID `json:"addressee_id" validate:"required"`
+}
+
+// SendRequest crea una solicitud de amistad de requester hacia addressee.
+func (s *Service) SendRequest(ctx context.Context, requesterID uuid.UUID, in CreateRequestInput) (Friendship, error) {
+	if in.AddresseeID == uuid.Nil {
+		return Friendship{}, httpx.BadRequest("addressee_id es obligatorio")
+	}
+	if in.AddresseeID == requesterID {
+		return Friendship{}, httpx.BadRequest("no puedes enviarte una solicitud a ti mismo")
+	}
+
+	// Se comprueba que el destinatario exista para poder responder 404 en vez
+	// de un 500 por violacion de foreign key.
+	if _, err := s.q.GetUserByID(ctx, in.AddresseeID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Friendship{}, httpx.ErrNotFound
+		}
+		return Friendship{}, httpx.ErrInternal.Wrap(err)
+	}
+
+	existing, err := s.q.GetFriendshipBetween(ctx, sqlc.GetFriendshipBetweenParams{
+		UserA: requesterID,
+		UserB: in.AddresseeID,
+	})
+	switch {
+	case err == nil:
+		return Friendship{}, conflictForExisting(existing, requesterID)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return Friendship{}, httpx.ErrInternal.Wrap(err)
+	}
+
+	created, err := s.q.CreateFriendRequest(ctx, sqlc.CreateFriendRequestParams{
+		RequesterID: requesterID,
+		AddresseeID: in.AddresseeID,
+	})
+	if err != nil {
+		// Carrera con otra solicitud simultanea del mismo par: el indice unico
+		// sobre el par normalizado la corta y aca se traduce a 409.
+		if isUniqueViolation(err) {
+			return Friendship{}, httpx.Conflict("ya existe una relacion con ese usuario")
+		}
+		return Friendship{}, httpx.ErrInternal.Wrap(err)
+	}
+	return toFriendship(created), nil
+}
+
+// Accept acepta una solicitud pendiente. Solo el destinatario puede aceptar.
+func (s *Service) Accept(ctx context.Context, userID, friendshipID uuid.UUID) (Friendship, error) {
+	accepted, err := s.q.AcceptFriendRequest(ctx, sqlc.AcceptFriendRequestParams{
+		ID:          friendshipID,
+		AddresseeID: userID,
+	})
+	if err == nil {
+		return toFriendship(accepted), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Friendship{}, httpx.ErrInternal.Wrap(err)
+	}
+
+	// La query no toco ninguna fila: hay que distinguir "no existe" de "no es
+	// tuya" y de "ya no esta pendiente".
+	return Friendship{}, s.explainFailedTransition(ctx, userID, friendshipID)
+}
+
+// Reject rechaza una solicitud pendiente recibida, o cancela una enviada.
+// En ambos casos se borra la fila para que el par pueda reintentar despues.
+func (s *Service) Reject(ctx context.Context, userID, friendshipID uuid.UUID) error {
+	existing, err := s.q.GetFriendshipByID(ctx, friendshipID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.ErrNotFound
+		}
+		return httpx.ErrInternal.Wrap(err)
+	}
+	if existing.RequesterID != userID && existing.AddresseeID != userID {
+		// 404 y no 403: quien no participa de la relacion no deberia poder
+		// confirmar ni siquiera que existe.
+		return httpx.ErrNotFound
+	}
+	if existing.Status != StatusPending {
+		return httpx.Conflict("esa solicitud ya fue respondida")
+	}
+
+	rows, err := s.q.DeleteFriendship(ctx, sqlc.DeleteFriendshipParams{
+		ID:     friendshipID,
+		UserID: userID,
+	})
+	if err != nil {
+		return httpx.ErrInternal.Wrap(err)
+	}
+	if rows == 0 {
+		return httpx.ErrNotFound
+	}
+	return nil
+}
+
+// Remove elimina una amistad existente. Cualquiera de los dos puede hacerlo.
+func (s *Service) Remove(ctx context.Context, userID, friendshipID uuid.UUID) error {
+	rows, err := s.q.DeleteFriendship(ctx, sqlc.DeleteFriendshipParams{
+		ID:     friendshipID,
+		UserID: userID,
+	})
+	if err != nil {
+		return httpx.ErrInternal.Wrap(err)
+	}
+	if rows == 0 {
+		return httpx.ErrNotFound
+	}
+	return nil
+}
+
+// List devuelve los amigos aceptados del usuario.
+func (s *Service) List(ctx context.Context, userID uuid.UUID) ([]Friend, error) {
+	rows, err := s.q.ListFriends(ctx, userID)
+	if err != nil {
+		return nil, httpx.ErrInternal.Wrap(err)
+	}
+
+	friends := make([]Friend, 0, len(rows))
+	for _, row := range rows {
+		friends = append(friends, Friend{
+			FriendshipID: row.FriendshipID,
+			UserID:       row.UserID,
+			Username:     row.Username,
+			DisplayName:  row.DisplayName,
+			AvatarURL:    row.AvatarUrl,
+			FriendsSince: row.FriendsSince,
+		})
+	}
+	return friends, nil
+}
+
+// PendingReceived devuelve las solicitudes que el usuario recibio y no
+// respondio todavia.
+func (s *Service) PendingReceived(ctx context.Context, userID uuid.UUID) ([]PendingRequest, error) {
+	rows, err := s.q.ListPendingRequestsReceived(ctx, userID)
+	if err != nil {
+		return nil, httpx.ErrInternal.Wrap(err)
+	}
+
+	requests := make([]PendingRequest, 0, len(rows))
+	for _, row := range rows {
+		requests = append(requests, PendingRequest{
+			FriendshipID: row.FriendshipID,
+			UserID:       row.UserID,
+			Username:     row.Username,
+			DisplayName:  row.DisplayName,
+			AvatarURL:    row.AvatarUrl,
+			RequestedAt:  row.RequestedAt,
+		})
+	}
+	return requests, nil
+}
+
+// AreFriends indica si dos usuarios tienen una amistad aceptada. Lo usa el
+// paquete permissions.
+func (s *Service) AreFriends(ctx context.Context, a, b uuid.UUID) (bool, error) {
+	ok, err := s.q.AreFriends(ctx, sqlc.AreFriendsParams{UserA: a, UserB: b})
+	if err != nil {
+		return false, httpx.ErrInternal.Wrap(err)
+	}
+	return ok, nil
+}
+
+func (s *Service) explainFailedTransition(ctx context.Context, userID, friendshipID uuid.UUID) error {
+	existing, err := s.q.GetFriendshipByID(ctx, friendshipID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.ErrNotFound
+		}
+		return httpx.ErrInternal.Wrap(err)
+	}
+	switch {
+	case existing.AddresseeID != userID && existing.RequesterID != userID:
+		return httpx.ErrNotFound
+	case existing.RequesterID == userID:
+		return httpx.ErrForbidden
+	case existing.Status == StatusAccepted:
+		return httpx.Conflict("esa solicitud ya fue aceptada")
+	default:
+		return httpx.Conflict("esa solicitud no esta pendiente")
+	}
+}
+
+func conflictForExisting(existing sqlc.Friendship, requesterID uuid.UUID) error {
+	switch existing.Status {
+	case StatusAccepted:
+		return httpx.Conflict("ya son amigos")
+	case StatusBlocked:
+		// Mismo mensaje para ambos lados: revelar quien bloqueo a quien seria
+		// filtrar informacion del otro usuario.
+		return httpx.Conflict("no se puede enviar una solicitud a ese usuario")
+	case StatusPending:
+		if existing.RequesterID == requesterID {
+			return httpx.Conflict("ya enviaste una solicitud a ese usuario")
+		}
+		return httpx.Conflict("ese usuario ya te envio una solicitud, aceptala en vez de enviar una nueva")
+	default:
+		return httpx.Conflict("ya existe una relacion con ese usuario")
+	}
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}

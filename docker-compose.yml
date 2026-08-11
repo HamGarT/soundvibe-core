@@ -1,0 +1,91 @@
+# Stack propio de soundvibe-core. Separado a proposito del stack de
+# soundvibe-media y completamente ajeno a Combiyki: distinto Postgres, distinto
+# volumen, distinta red.
+services:
+  core-db:
+    image: postgres:16-alpine
+    container_name: sv-core-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${CORE_DB_NAME:-soundvibe_core}
+      POSTGRES_USER: ${CORE_DB_USER:-soundvibe}
+      POSTGRES_PASSWORD: ${CORE_DB_PASSWORD:?CORE_DB_PASSWORD es obligatoria}
+    volumes:
+      - core-db-data:/var/lib/postgresql/data
+    networks:
+      - soundvibe-core-net
+    # El puerto se publica solo en loopback: es para correr migraciones y psql
+    # desde el VPS, no para exponer Postgres a internet.
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CORE_DB_USER:-soundvibe} -d ${CORE_DB_NAME:-soundvibe_core}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  core-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sv-core-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Dentro de la red de compose el host de la BD es el nombre del servicio,
+      # sin importar lo que diga el .env (que sirve tambien para correr fuera de
+      # Docker).
+      CORE_DB_HOST: core-db
+      CORE_DB_PORT: 5432
+    ports:
+      # Solo loopback: en produccion el unico que entra desde afuera es el
+      # reverse proxy (Caddy, que corre host-networked y alcanza 127.0.0.1 sin
+      # problema). Publicar en 0.0.0.0 dejaria /internal/* alcanzable por IP
+      # directa, esquivando la regla del proxy que lo bloquea.
+      - "127.0.0.1:8091:8091"
+    depends_on:
+      core-db:
+        condition: service_healthy
+    networks:
+      - soundvibe-core-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+  # Corre las migraciones y termina. Se invoca a mano:
+  #   docker compose run --rm migrate
+  migrate:
+    image: migrate/migrate:v4.18.1
+    profiles: ["tools"]
+    volumes:
+      - ./internal/db/migrations:/migrations:ro
+    networks:
+      - soundvibe-core-net
+    depends_on:
+      core-db:
+        condition: service_healthy
+    entrypoint:
+      - migrate
+      - -path=/migrations
+      - -database=postgres://${CORE_DB_USER:-soundvibe}:${CORE_DB_PASSWORD}@core-db:5432/${CORE_DB_NAME:-soundvibe_core}?sslmode=disable
+    command: ["up"]
+
+networks:
+  soundvibe-core-net:
+    driver: bridge
+    # Nombre fijo y explicito. Sin esto, compose lo derivaria del nombre del
+    # directorio del proyecto, y el compose de soundvibe-media —que se engancha
+    # a esta red por nombre— dejaria de encontrarla con solo clonar el repo en
+    # una carpeta llamada distinto.
+    name: soundvibe-core-net
+
+volumes:
+  core-db-data:
