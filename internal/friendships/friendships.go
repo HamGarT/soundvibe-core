@@ -17,6 +17,7 @@ import (
 
 	"github.com/soundvibe/core/internal/db/sqlc"
 	"github.com/soundvibe/core/internal/httpx"
+	"github.com/soundvibe/core/internal/revocation"
 )
 
 // Estados admitidos por la columna friendships.status.
@@ -27,11 +28,12 @@ const (
 )
 
 type Service struct {
-	q *sqlc.Queries
+	q       *sqlc.Queries
+	revoker revocation.Notifier
 }
 
-func NewService(q *sqlc.Queries) *Service {
-	return &Service{q: q}
+func NewService(q *sqlc.Queries, revoker revocation.Notifier) *Service {
+	return &Service{q: q, revoker: revoker}
 }
 
 // Friendship es la vista de una relacion tal como se devuelve al cliente.
@@ -176,6 +178,14 @@ func (s *Service) Reject(ctx context.Context, userID, friendshipID uuid.UUID) er
 
 // Remove elimina una amistad existente. Cualquiera de los dos puede hacerlo.
 func (s *Service) Remove(ctx context.Context, userID, friendshipID uuid.UUID) error {
+	// Se lee antes de borrar para saber quien era la otra parte: despues del
+	// DELETE esa informacion ya no esta, y hace falta para avisar de la
+	// revocacion.
+	existing, err := s.q.GetFriendshipByID(ctx, friendshipID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return httpx.ErrInternal.Wrap(err)
+	}
+
 	rows, err := s.q.DeleteFriendship(ctx, sqlc.DeleteFriendshipParams{
 		ID:     friendshipID,
 		UserID: userID,
@@ -186,6 +196,14 @@ func (s *Service) Remove(ctx context.Context, userID, friendshipID uuid.UUID) er
 	if rows == 0 {
 		return httpx.ErrNotFound
 	}
+
+	// Romper la amistad quita el permiso en **ambas** direcciones, asi que hay
+	// que revisar los dos rooms: cualquiera de los dos podia estar escuchando al
+	// otro en este momento.
+	if existing.ID != uuid.Nil {
+		s.revoker.HostPermissionsChanged(existing.RequesterID, existing.AddresseeID)
+	}
+
 	return nil
 }
 

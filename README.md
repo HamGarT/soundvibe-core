@@ -174,6 +174,26 @@ compartir apagado: es su propia actividad, por ejemplo al reconectar desde otro
 dispositivo. Un `share_default` desconocido **falla cerrado** (500), nunca
 permite por defecto.
 
+### Revocacion en vivo
+
+El permiso se valida al entrar al room, asi que cambiar los permisos no alcanza
+para cortarle el audio a quien ya esta adentro. Cuando `SIGNALING_INTERNAL_URL`
+esta configurada, core avisa a `soundvibe-media/signaling` (`POST
+/internal/revoke`) y este expulsa del SFU a quien perdio el permiso. Se avisa en
+tres momentos:
+
+| Cambio | Rooms a revisar |
+|---|---|
+| `PATCH /users/me` con `share_default` | El del propio usuario |
+| `PUT` / `DELETE` de una excepcion | El del propio usuario |
+| `DELETE /friendships/{id}` | **Los dos**: la amistad se rompe en ambos sentidos |
+
+Es **best-effort a proposito**: la base de datos es la fuente de verdad y el
+cambio se guarda igual si signaling esta caido. En el peor caso degrada a "se
+revalida en el proximo join". Nada de esto puede hacer fallar el request del
+usuario, y el aviso sale en una goroutine con contexto propio — colgarlo del
+contexto del request lo cancelaria justo al responder.
+
 ## Base de datos
 
 Cuatro migraciones: `users`, `friendships`, `listening_share_exceptions`,
@@ -253,6 +273,9 @@ servicio se niega a arrancar sin ellas**:
 - `JWT_ACCESS_SECRET` (minimo 32 caracteres)
 - `JWT_REFRESH_SECRET` (minimo 32 caracteres, distinto del anterior)
 - `INTERNAL_API_KEY` (minimo 16 caracteres)
+
+`SIGNALING_INTERNAL_URL` es opcional: vacia deshabilita la revocacion en vivo, y
+el servicio lo avisa al arrancar.
 
 ## Decisiones que conviene no revertir sin pensarlo
 

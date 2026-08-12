@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,19 +31,94 @@ const (
 	testPassword       = "password-de-test-1234"
 )
 
-type harness struct {
-	t      *testing.T
+// fakeSignaling imita el /internal/revoke de soundvibe-media/signaling, para
+// poder verificar que core avisa cuando cambian los permisos sin necesitar el
+// otro servicio ni un SFU.
+type fakeSignaling struct {
 	server *httptest.Server
+
+	mu      sync.Mutex
+	hostIDs []string
+	apiKey  string
+	// status permite simular que signaling responde con error.
+	status int
+}
+
+func newFakeSignaling(t *testing.T) *fakeSignaling {
+	t.Helper()
+
+	f := &fakeSignaling{status: http.StatusOK}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/revoke", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			HostID string `json:"host_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+
+		f.mu.Lock()
+		f.hostIDs = append(f.hostIDs, in.HostID)
+		f.apiKey = r.Header.Get("X-Internal-Api-Key")
+		status := f.status
+		f.mu.Unlock()
+
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			_, _ = w.Write([]byte(`{"room":"listen:x","checked":0,"evicted":0}`))
+		}
+	})
+
+	f.server = httptest.NewServer(mux)
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeSignaling) received() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.hostIDs))
+	copy(out, f.hostIDs)
+	return out
+}
+
+func (f *fakeSignaling) lastAPIKey() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.apiKey
+}
+
+func (f *fakeSignaling) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hostIDs = nil
+}
+
+type harness struct {
+	t         *testing.T
+	server    *httptest.Server
+	signaling *fakeSignaling
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 
+	fake := newFakeSignaling(t)
+	h := newHarnessWithSignalingURL(t, fake.server.URL)
+	h.signaling = fake
+	return h
+}
+
+// newHarnessWithSignalingURL permite apuntar a una URL que no responde, para
+// probar que un cambio de permisos se guarda igual con signaling caido.
+func newHarnessWithSignalingURL(t *testing.T, signalingURL string) *harness {
+	t.Helper()
+
 	pool := testutil.Pool(t)
 
 	cfg := config.Config{
-		Env:  "test",
-		Port: "0",
+		SignalingInternalURL: signalingURL,
+		Env:                  "test",
+		Port:                 "0",
 		JWT: config.JWTConfig{
 			AccessSecret:  []byte(testAccessSecret),
 			RefreshSecret: []byte(testRefreshSecret),

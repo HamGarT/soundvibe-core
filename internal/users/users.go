@@ -15,6 +15,7 @@ import (
 
 	"github.com/soundvibe/core/internal/db/sqlc"
 	"github.com/soundvibe/core/internal/httpx"
+	"github.com/soundvibe/core/internal/revocation"
 )
 
 // Valores admitidos por la columna users.share_default.
@@ -25,11 +26,12 @@ const (
 )
 
 type Service struct {
-	q *sqlc.Queries
+	q       *sqlc.Queries
+	revoker revocation.Notifier
 }
 
-func NewService(q *sqlc.Queries) *Service {
-	return &Service{q: q}
+func NewService(q *sqlc.Queries, revoker revocation.Notifier) *Service {
+	return &Service{q: q, revoker: revoker}
 }
 
 // Profile es el perfil completo, solo para el propio usuario: incluye email y
@@ -139,6 +141,14 @@ func (s *Service) Update(ctx context.Context, userID uuid.UUID, in UpdateInput) 
 		}
 		return Profile{}, httpx.ErrInternal.Wrap(err)
 	}
+
+	// Si el usuario restringio con quien comparte, hay que echar del room a los
+	// oyentes que acaban de perder el permiso: entrar al room lo autoriza una
+	// sola vez, al entrar.
+	if in.ShareDefault != nil {
+		s.revoker.HostPermissionsChanged(userID)
+	}
+
 	return toProfile(user), nil
 }
 

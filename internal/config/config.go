@@ -22,6 +22,14 @@ type Config struct {
 	InternalAPIKey     string
 	CORSAllowedOrigins []string
 
+	// SignalingInternalURL es la base de soundvibe-media/signaling, que se avisa
+	// cuando cambian los permisos para que eche de los rooms a quien los perdio.
+	//
+	// Opcional: vacia deja la revocacion en vivo deshabilitada y el servicio
+	// funciona igual, con la limitacion de que el permiso solo se valida al
+	// entrar al room. Se avisa en el log al arrancar.
+	SignalingInternalURL string
+
 	// Rate limit por IP de /auth/login y /auth/register. Configurable porque
 	// los tests de integracion necesitan un limite alto: todos sus requests
 	// salen de la misma IP.
@@ -67,7 +75,8 @@ func Load() (Config, error) {
 			Password: os.Getenv("CORE_DB_PASSWORD"),
 			SSLMode:  env("CORE_DB_SSLMODE", "disable"),
 		},
-		InternalAPIKey: os.Getenv("INTERNAL_API_KEY"),
+		InternalAPIKey:       os.Getenv("INTERNAL_API_KEY"),
+		SignalingInternalURL: strings.TrimRight(strings.TrimSpace(os.Getenv("SIGNALING_INTERNAL_URL")), "/"),
 	}
 
 	maxConns, err := envInt("CORE_DB_MAX_CONNS", 10)

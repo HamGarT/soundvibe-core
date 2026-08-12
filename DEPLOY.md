@@ -163,8 +163,13 @@ CORE_DB_PASSWORD=<el generado arriba>
 JWT_ACCESS_SECRET=<el generado arriba>
 JWT_REFRESH_SECRET=<otro, distinto del anterior>
 INTERNAL_API_KEY=<el compartido>
+SIGNALING_INTERNAL_URL=http://sv-signaling:8092
 CORS_ALLOWED_ORIGINS=
 ```
+
+> `SIGNALING_INTERNAL_URL` es lo que habilita la **revocacion en vivo**: sin ella
+> el permiso se sigue validando al entrar al room, pero a quien ya esta adentro no
+> se lo echa cuando pierde el permiso. Si queda vacia, core lo avisa al arrancar.
 
 Editar `~/soundvibe-media/.env` (`cp .env.example .env` primero):
 
@@ -175,6 +180,7 @@ INTERNAL_API_KEY=<EL MISMO que en soundvibe-core>
 LIVEKIT_API_KEY=APIsoundvibe
 LIVEKIT_API_SECRET=<el compartido de livekit>
 LIVEKIT_URL=wss://livekit.<tudominio>
+LIVEKIT_API_URL=http://host.docker.internal:7880
 CORE_DOMAIN=api.<tudominio>
 SIGNALING_DOMAIN=signaling.<tudominio>
 LIVEKIT_DOMAIN=livekit.<tudominio>
@@ -438,6 +444,8 @@ make migrate-down    # revierte una sola migracion
 | `signaling` dice `core: unreachable` | Los dos stacks no comparten la red; ver paso 6 |
 | Caddy no consigue certificado | DNS sin propagar, o 80/tcp cerrado |
 | Login devuelve 429 | Rate limit por IP (10/min). Es correcto; sube con `AUTH_RATE_LIMIT_PER_MINUTE` |
+| Apagar el compartir no echa a nadie | Falta `SIGNALING_INTERNAL_URL` en core o `LIVEKIT_API_URL` en signaling; los dos lo avisan al arrancar |
+| `no se pudo avisar a signaling` en el log | El cambio se guardo igual; revisar que signaling este arriba y en la misma red |
 | Conecta al room pero no hay audio | Firewall UDP; ver tabla del paso 8.2 |
 | `relation "users" does not exist` | Faltan las migraciones: `make migrate-up` |
 
@@ -459,10 +467,6 @@ docker compose logs signaling | grep '"level":"ERROR"'
 
 ## 12. Lo que queda pendiente por decision, no por olvido
 
-- **Revocacion en vivo.** Si un host apaga el compartir mientras alguien lo
-  escucha, el que ya entro sigue escuchando: el permiso solo se consulta al
-  entrar. Las dos opciones estan en el README de `soundvibe-media`. Conviene
-  resolverlo antes de publicar la app.
 - **El rate limit es en memoria.** Correcto con un solo contenedor de API. Con
   varias replicas cada una cuenta por separado y el limite efectivo se multiplica.
 - **`middleware.RealIP` esta activo.** Correcto detras de Caddy. Si algun dia se

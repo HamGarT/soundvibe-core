@@ -3,6 +3,7 @@ package httpserver
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/soundvibe/core/internal/friendships"
 	"github.com/soundvibe/core/internal/httpx"
 	"github.com/soundvibe/core/internal/permissions"
+	"github.com/soundvibe/core/internal/revocation"
 	"github.com/soundvibe/core/internal/users"
 )
 
@@ -26,14 +28,25 @@ func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
 	tokens := auth.NewTokenManager(cfg.JWT)
 	authMiddleware := tokens.Middleware
 
+	// Sin SIGNALING_INTERNAL_URL la revocacion en vivo queda deshabilitada: el
+	// permiso se sigue validando al entrar al room, pero a quien ya esta adentro
+	// no se lo echa.
+	var revoker revocation.Notifier = revocation.Disabled{}
+	if cfg.SignalingInternalURL != "" {
+		revoker = revocation.New(cfg.SignalingInternalURL, cfg.InternalAPIKey)
+	} else {
+		slog.Warn("SIGNALING_INTERNAL_URL sin configurar: la revocacion en vivo queda " +
+			"deshabilitada, un oyente que pierde el permiso sigue escuchando hasta que se va")
+	}
+
 	authHandler := auth.NewHandler(
 		auth.NewService(q, tokens),
 		auth.NewRateLimiter(cfg.AuthRateLimitPerMinute, cfg.AuthRateLimitBurst),
 		authMiddleware,
 	)
-	usersHandler := users.NewHandler(users.NewService(q), authMiddleware)
-	friendshipsHandler := friendships.NewHandler(friendships.NewService(q), authMiddleware)
-	permissionsHandler := permissions.NewHandler(permissions.NewService(q), authMiddleware)
+	usersHandler := users.NewHandler(users.NewService(q, revoker), authMiddleware)
+	friendshipsHandler := friendships.NewHandler(friendships.NewService(q, revoker), authMiddleware)
+	permissionsHandler := permissions.NewHandler(permissions.NewService(q, revoker), authMiddleware)
 
 	r := chi.NewRouter()
 

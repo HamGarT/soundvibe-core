@@ -15,15 +15,17 @@ import (
 
 	"github.com/soundvibe/core/internal/db/sqlc"
 	"github.com/soundvibe/core/internal/httpx"
+	"github.com/soundvibe/core/internal/revocation"
 	"github.com/soundvibe/core/internal/users"
 )
 
 type Service struct {
-	q *sqlc.Queries
+	q       *sqlc.Queries
+	revoker revocation.Notifier
 }
 
-func NewService(q *sqlc.Queries) *Service {
-	return &Service{q: q}
+func NewService(q *sqlc.Queries, revoker revocation.Notifier) *Service {
+	return &Service{q: q, revoker: revoker}
 }
 
 // Exception es una excepcion al default del usuario, con el perfil del amigo
@@ -115,6 +117,11 @@ func (s *Service) SetException(ctx context.Context, userID, friendID uuid.UUID, 
 		return Exception{}, httpx.ErrInternal.Wrap(err)
 	}
 
+	// La excepcion puede haber excluido a alguien que esta escuchando ahora
+	// mismo. Se avisa siempre, incluso al incluir: signaling revalida a todos los
+	// presentes y decide, asi que aca no hace falta razonar sobre el caso.
+	s.revoker.HostPermissionsChanged(userID)
+
 	return Exception{
 		FriendID:    stored.FriendID,
 		Username:    friend.Username,
@@ -137,6 +144,11 @@ func (s *Service) DeleteException(ctx context.Context, userID, friendID uuid.UUI
 	if rows == 0 {
 		return httpx.ErrNotFound
 	}
+
+	// Quitar una excepcion tambien puede quitar permiso: si el default es
+	// selected_only, el amigo que estaba incluido deja de estarlo.
+	s.revoker.HostPermissionsChanged(userID)
+
 	return nil
 }
 
