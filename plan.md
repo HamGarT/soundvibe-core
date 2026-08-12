@@ -308,3 +308,130 @@ PORT=8091
 - Push notifications — se evaluará más adelante, probablemente con Firebase
   Cloud Messaging (gratis, sin el riesgo de costo de Firestore), pero no es
   parte de esta fase.
+
+---
+
+# Fase 5 — Capa de presencia y "tune in" (PENDIENTE, no empezada)
+
+Estado al 2026-08-12: **nada de esto está construido.** Las fases 1 a 4 están
+terminadas y verificadas, más la revocación en vivo (que no estaba en el plan
+original). Lo que sigue son las decisiones ya tomadas para esta fase, anotadas
+para no rediscutirlas.
+
+## El feature
+
+Una pantalla de amigos donde el usuario ve **cuáles de sus amigos están activos y
+qué están reproduciendo en este momento**, con un botón **"tune in"** para
+sumarse a escuchar. Solo aparecen los amigos que dieron permiso — lo que ya
+resuelven `share_default` y las excepciones.
+
+## Decisiones tomadas (con el motivo, para no repetir la discusión)
+
+**1. La room se crea cuando el host publica, NO cuando el oyente toca tune in.**
+El host es el que publica audio; si el oyente entrara primero, caería en una room
+vacía y escucharía silencio. LiveKit crea la room al entrar el primer
+participante (`auto_create: true`).
+
+**2. El host NO publica de forma continua: publica bajo demanda.**
+Un host publicando sin oyentes cuesta poco al servidor (~13 Mbit/s con 100 hosts)
+pero **le cuesta batería y datos móviles al teléfono**, para que nadie escuche.
+Eso es lo que hace que una app se desinstale. Entonces: la presencia viaja por un
+canal liviano, y el audio arranca recién cuando alguien toca tune in.
+
+Lo que se compra con eso: **tune in deja de ser instantáneo** (~1-3s mientras el
+host se conecta y empieza a publicar). Se disimula en la UI con "conectando…".
+
+**3. Por lo anterior, la presencia NO puede salir de `ListRooms` de LiveKit.**
+Fue una idea descartada: con publicación bajo demanda no hay ninguna room abierta
+mientras la gente escucha sola, así que todos aparecerían como inactivos. La
+fuente de verdad de "quién está activo y qué suena" es la capa de WebSocket.
+
+**4. La metadata pasa por el MISMO filtro de permisos que el audio.**
+Si la pantalla de amigos muestra "Ana está escuchando X" a alguien que Ana
+excluyó, se filtró su actividad por la UI mientras se bloqueaba cuidadosamente su
+audio. El endpoint de amigos activos va detrás de `CanListen`, no por un camino
+de "presencia" separado que se olvide de preguntar.
+
+**5. El audio sale del reproductor propio de la app, no del micrófono ni de otras
+apps.** Los usuarios tienen los archivos **locales** en el teléfono. Esto
+importa porque:
+- Capturar audio de otras apps (Spotify) es imposible en la práctica:
+  `AudioPlaybackCapture` de Android permite que la app se niegue (y las de música
+  se niegan), y en iOS no existe API. No aplica a este caso.
+- Se toma el PCM del propio decodificador, antes del parlante: sin ruido de
+  ambiente y sin AEC/NS/AGC arruinando la música.
+- **Nunca capturar por micrófono.** Suena horrible y pide un permiso que en una
+  app de música parece espionaje. Verificar que el módulo de audio de WebRTC no
+  inicialice el mic igual.
+
+**6. Se descarta la arquitectura de "copias sincronizadas".** Reproducir la copia
+local de cada uno sincronizada sería casi gratis, pero los archivos son locales y
+distintos por usuario: es improbable que el amigo tenga el mismo archivo. El
+streaming en vivo por el SFU es la decisión correcta acá, no un lujo.
+(Optimización para mucho después: si el oyente resulta tener la misma canción,
+usar su copia. Agrega emparejamiento de tracks y control de deriva; no ahora.)
+
+**7. Calidad de audio: Opus 128-192 kbps estéreo.** La calidad la decide
+enteramente el cliente que publica — el SFU no transcodifica, así que en el
+servidor no hay nada que tocar. En el cliente: `echoCancellation`,
+`noiseSuppression`, `autoGainControl` y `dtx` en **false**; `red` en true;
+`stereo` en true. Con la config por defecto (optimizada para voz, ~32 kbps mono)
+la música suena a llamada telefónica.
+
+## A construir
+
+### Backend — `soundvibe-media/signaling`
+
+1. **WebSocket de presencia.** El host anuncia "estoy activo, suena esto"
+   (título, artista, arte, duración, posición). Autenticado con el access token
+   de core vía `/internal/introspect`, igual que `/rooms/join`.
+2. **`GET /rooms/active`** para la pantalla de amigos: resuelve el usuario, pide
+   su lista de amigos a core, la cruza con los hosts activos del WebSocket
+   (conjunto chico), y filtra por permiso **antes** de devolver la metadata.
+3. **Aviso al host cuando alguien toca tune in**, para que empiece a publicar
+   desde la posición actual. El oyente entra a mitad de canción, que es justo la
+   semántica de "tune in" (como una radio).
+
+### Backend — `soundvibe-core`
+
+4. **Endpoint de permisos en lote**: dada una lista de hosts, cuáles puede
+   escuchar el usuario. Una llamada en vez de N, porque la pantalla de amigos se
+   refresca seguido.
+
+### Cliente (KMP)
+
+5. **Inyectar el PCM del reproductor propio en LiveKit** en lugar del micrófono.
+   Es la parte genuinamente peluda: el SDK de Android de LiveKit está pensado
+   micrófono-primero. Tiene soporte para fuentes de audio personalizadas, pero
+   hay que mirar la API exacta de la versión que se use, no asumirla — cambió
+   entre versiones. Acá va el esfuerzo de investigación del lado del cliente.
+
+## Casos que hay que manejar (hoy nadie los cubre)
+
+- **El host deja de reproducir o cierra la app mientras alguien lo escucha.** Los
+  oyentes quedan en una room sin audio, en silencio y sin enterarse. Con la capa
+  de presencia se resuelve casi gratis (el host desaparece de los activos); sin
+  eso es silencio inexplicable, que el usuario lee como "la app está rota".
+- **Un host no puede escuchar y transmitir a la vez**: hoy el host recibe
+  `canSubscribe: false`. Probablemente correcto (está escuchando su propia
+  música), pero si algún día se quiere "escuchar juntos", ese grant cambia.
+- **Presencia obsoleta** si el teléfono pierde conexión sin cerrar el WebSocket:
+  hace falta heartbeat o timeout, o la pantalla muestra gente activa que no lo
+  está.
+
+## Capacidad, para referencia
+
+El costo lo determina el **fan-out**, no la cantidad de hosts. Con Opus a
+128 kbps: el egreso son `oyentes_totales × 128 kbps`. Techo del VPS
+(200 Mbit/s): **~1.500 streams simultáneos**; a 192 kbps, ~1.000. Con 100 hosts y
+pocos oyentes cada uno se está lejos. El SFU **no transcodifica**, así que el
+cuello es la red primero, el packet rate después, y el CPU bastante más lejos.
+Revisar la política de fair use de tráfico de Contabo antes de escalar: un stream
+de 128 kbps son ~58 MB/hora.
+
+## Lo que NO cambia
+
+Los permisos, los tokens de LiveKit, los grants por rol y la revocación en vivo
+ya están construidos y verificados, y sirven igual para este modelo. El host pide
+su token cuando le toca publicar, sea al empezar a escuchar o cuando llega el
+primer oyente.
