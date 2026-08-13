@@ -8,6 +8,7 @@ package permissions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,19 @@ type Decision struct {
 	Allowed bool   `json:"allowed"`
 	Reason  string `json:"reason"`
 }
+
+// HostDecision es la decision para un host puntual dentro de una consulta en
+// lote. Decision va embebida, asi que en JSON sale plano:
+// {"host_id": ..., "allowed": ..., "reason": ...}.
+type HostDecision struct {
+	HostID uuid.UUID `json:"host_id"`
+	Decision
+}
+
+// MaxBatchHosts acota el tamano de una consulta en lote. La pantalla de amigos
+// cruza la lista de amigos con los hosts activos, que es un conjunto chico; un
+// limite generoso alcanza y evita que un cliente pida evaluar miles de ids.
+const MaxBatchHosts = 200
 
 // Motivos posibles de una decision. Son estables: el servicio de signaling
 // puede loguearlos o mostrarlos.
@@ -190,23 +204,38 @@ func (s *Service) CanListen(ctx context.Context, hostID, listenerID uuid.UUID) (
 		UserID:   hostID,
 		FriendID: listenerID,
 	})
-	hasException := true
+	var excluded *bool
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return Decision{}, httpx.ErrInternal.Wrap(err)
 		}
-		hasException = false
+	} else {
+		excluded = &exception.Excluded
 	}
 
-	switch host.ShareDefault {
+	return applyShareDefault(host.ShareDefault, excluded)
+}
+
+// applyShareDefault es la parte de la decision que depende solo del
+// share_default del host y de la excepcion para ese oyente (nil si no hay).
+// Asume que la amistad ya fue verificada.
+//
+// Vive aparte porque la comparten CanListen y CanListenBatch: si cada camino
+// reimplementara las reglas podrian divergir, y la version en lote es
+// justamente la que alimenta la pantalla de amigos.
+func applyShareDefault(shareDefault string, excluded *bool) (Decision, error) {
+	switch shareDefault {
+	case users.ShareNobody:
+		return Decision{Allowed: false, Reason: ReasonSharingDisabled}, nil
+
 	case users.ShareAllFriends:
-		if hasException && exception.Excluded {
+		if excluded != nil && *excluded {
 			return Decision{Allowed: false, Reason: ReasonExplicitlyExcluded}, nil
 		}
 		return Decision{Allowed: true, Reason: ReasonDefaultAllFriends}, nil
 
 	case users.ShareSelectedOnly:
-		if hasException && !exception.Excluded {
+		if excluded != nil && !*excluded {
 			return Decision{Allowed: true, Reason: ReasonExplicitlyIncluded}, nil
 		}
 		return Decision{Allowed: false, Reason: ReasonNotSelected}, nil
@@ -215,6 +244,88 @@ func (s *Service) CanListen(ctx context.Context, hostID, listenerID uuid.UUID) (
 		// La constraint CHECK de la tabla impide llegar aca; si pasara, se
 		// falla cerrado en vez de permitir por defecto.
 		return Decision{}, httpx.ErrInternal.Wrap(
-			errors.New("share_default desconocido: " + host.ShareDefault))
+			errors.New("share_default desconocido: " + shareDefault))
 	}
+}
+
+// BatchInput es el body de POST /internal/listening-permissions.
+//
+// Va por POST y no por query string porque la lista de hosts puede ser larga:
+// 200 UUIDs son ~7 KB, mas de lo que conviene meter en una URL.
+type BatchInput struct {
+	Listener uuid.UUID `json:"listener" validate:"required"`
+	// Hosts vacio es valido y devuelve una lista vacia: le ahorra a quien llama
+	// tener que ramificar cuando no hay ningun host activo.
+	Hosts []uuid.UUID `json:"hosts"`
+}
+
+// CanListenBatch resuelve de una vez si `listener` puede escuchar a cada uno de
+// `hosts`. Aplica exactamente las mismas reglas que CanListen, pero con una sola
+// consulta a la BD en vez de tres por host.
+//
+// Lo consume la pantalla de amigos via soundvibe-media/signaling, que se
+// refresca seguido: pedir permiso host por host serian N llamadas HTTP y 3N
+// queries cada vez.
+//
+// El resultado conserva el orden de llegada de `hosts`, deduplicado. Un host
+// que no existe se responde como not_friends, sin revelar si la cuenta existe.
+func (s *Service) CanListenBatch(ctx context.Context, listenerID uuid.UUID, hostIDs []uuid.UUID) ([]HostDecision, error) {
+	if len(hostIDs) > MaxBatchHosts {
+		return nil, httpx.BadRequest(fmt.Sprintf(
+			"no se pueden consultar mas de %d hosts por llamada", MaxBatchHosts))
+	}
+
+	unique := make([]uuid.UUID, 0, len(hostIDs))
+	seen := make(map[uuid.UUID]struct{}, len(hostIDs))
+	for _, hostID := range hostIDs {
+		if _, dup := seen[hostID]; dup {
+			continue
+		}
+		seen[hostID] = struct{}{}
+		unique = append(unique, hostID)
+	}
+	if len(unique) == 0 {
+		return []HostDecision{}, nil
+	}
+
+	rows, err := s.q.BatchListeningInputs(ctx, sqlc.BatchListeningInputsParams{
+		ListenerID: listenerID,
+		HostIds:    unique,
+	})
+	if err != nil {
+		return nil, httpx.ErrInternal.Wrap(err)
+	}
+
+	byHost := make(map[uuid.UUID]sqlc.BatchListeningInputsRow, len(rows))
+	for _, row := range rows {
+		byHost[row.HostID] = row
+	}
+
+	decisions := make([]HostDecision, 0, len(unique))
+	for _, hostID := range unique {
+		decision, err := s.decideFromRow(hostID, listenerID, byHost)
+		if err != nil {
+			return nil, err
+		}
+		decisions = append(decisions, HostDecision{HostID: hostID, Decision: decision})
+	}
+	return decisions, nil
+}
+
+func (s *Service) decideFromRow(
+	hostID, listenerID uuid.UUID,
+	byHost map[uuid.UUID]sqlc.BatchListeningInputsRow,
+) (Decision, error) {
+	// Mismo criterio que CanListen: la propia actividad siempre se permite.
+	if hostID == listenerID {
+		return Decision{Allowed: true, Reason: ReasonSelf}, nil
+	}
+
+	// Sin fila el host no existe, y un usuario inexistente no es amigo de nadie.
+	row, ok := byHost[hostID]
+	if !ok || !row.AreFriends {
+		return Decision{Allowed: false, Reason: ReasonNotFriends}, nil
+	}
+
+	return applyShareDefault(row.ShareDefault, row.ExceptionExcluded)
 }

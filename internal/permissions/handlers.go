@@ -36,6 +36,7 @@ func (h *Handler) Routes() chi.Router {
 // /internal. El middleware de API key lo aplica el router principal.
 func (h *Handler) RegisterInternal(r chi.Router) {
 	r.Get("/listening-permission", h.listeningPermission)
+	r.Post("/listening-permissions", h.listeningPermissionsBatch)
 }
 
 func (h *Handler) listExceptions(w http.ResponseWriter, r *http.Request) {
@@ -126,4 +127,29 @@ func (h *Handler) listeningPermission(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusForbidden
 	}
 	httpx.JSON(w, r, status, decision)
+}
+
+// listeningPermissionsBatch responde la decision para varios hosts a la vez. Lo
+// consume la pantalla de amigos (via signaling), que necesita saber de quienes
+// puede mostrar actividad antes de pintar la lista.
+//
+// A diferencia del endpoint individual, siempre responde 200: el resultado es
+// una mezcla de permitidos y denegados, asi que el status no puede representar
+// la decision. Cada elemento lleva la suya.
+func (h *Handler) listeningPermissionsBatch(w http.ResponseWriter, r *http.Request) {
+	var in BatchInput
+	if err := httpx.DecodeAndValidate(r, &in); err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+
+	decisions, err := h.svc.CanListenBatch(r.Context(), in.Listener, in.Hosts)
+	if err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	httpx.JSON(w, r, http.StatusOK, map[string]any{
+		"listener": in.Listener,
+		"results":  decisions,
+	})
 }

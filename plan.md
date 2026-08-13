@@ -311,12 +311,13 @@ PORT=8091
 
 ---
 
-# Fase 5 — Capa de presencia y "tune in" (PENDIENTE, no empezada)
+# Fase 5 — Capa de presencia y "tune in" (EN CURSO)
 
-Estado al 2026-08-12: **nada de esto está construido.** Las fases 1 a 4 están
-terminadas y verificadas, más la revocación en vivo (que no estaba en el plan
-original). Lo que sigue son las decisiones ya tomadas para esta fase, anotadas
-para no rediscutirlas.
+Estado al 2026-08-12: las fases 1 a 4 están terminadas y verificadas, más la
+revocación en vivo (que no estaba en el plan original). De la fase 5 está hecho
+el **punto 4** (permisos en lote), que era la única parte que vive en este
+repo — el resto es `soundvibe-media/signaling` y el cliente KMP. Lo que sigue
+son las decisiones ya tomadas para esta fase, anotadas para no rediscutirlas.
 
 ## El feature
 
@@ -353,8 +354,28 @@ audio. El endpoint de amigos activos va detrás de `CanListen`, no por un camino
 de "presencia" separado que se olvide de preguntar.
 
 **5. El audio sale del reproductor propio de la app, no del micrófono ni de otras
-apps.** Los usuarios tienen los archivos **locales** en el teléfono. Esto
-importa porque:
+apps. NUNCA el micrófono — esto no se negocia, ni siquiera técnicamente.**
+
+Decisión reafirmada el 2026-08-12 y cerrada: aunque el micrófono se abra y sus
+datos se descarten y reemplacen por la canción (sin grabar ni enviar nada del
+ambiente), **Android muestra el indicador de "micrófono en uso" mientras se
+transmite**. El usuario ve que su app de música está usando el micrófono y no
+razona sobre la implementación: concluye que la app lo está espiando. Eso solo
+basta para hundir el producto, así que el camino soportado por el SDK de LiveKit
+(sobrescribir el buffer del track de micrófono, que es lo que hace su propio
+ejemplo `screenshare-audio`) **queda descartado de forma permanente**. No volver
+a proponerlo.
+
+Consecuencia técnica, verificada contra el SDK: `AudioDeviceModule` es una
+envoltura fina sobre un `webrtc::AudioDeviceModule` de C++ y
+`getNativeAudioDeviceModulePointer()` tiene que devolver un puntero nativo real,
+así que **no se puede escribir un ADM propio en Kotlin**; y
+`JavaAudioDeviceModule` siempre crea un `WebRtcAudioRecord`, sin opción de
+desactivar la grabación. Es decir: sin micrófono, el audio no puede salir por el
+stack WebRTC del teléfono sin código nativo. Las dos salidas que quedan son
+LiveKit Ingress (RTMP, el teléfono codifica y empuja) o un ADM nativo en C++.
+
+Los usuarios tienen los archivos **locales** en el teléfono. Esto importa porque:
 - Capturar audio de otras apps (Spotify) es imposible en la práctica:
   `AudioPlaybackCapture` de Android permite que la app se niegue (y las de música
   se niegan), y en iOS no existe API. No aplica a este caso.
@@ -394,17 +415,64 @@ la música suena a llamada telefónica.
 
 ### Backend — `soundvibe-core`
 
-4. **Endpoint de permisos en lote**: dada una lista de hosts, cuáles puede
+4. ~~**Endpoint de permisos en lote**: dada una lista de hosts, cuáles puede
    escuchar el usuario. Una llamada en vez de N, porque la pantalla de amigos se
-   refresca seguido.
+   refresca seguido.~~ **HECHO** — `POST /internal/listening-permissions`,
+   documentado en el README. Comparte la función de decisión con el endpoint
+   individual (no hay dos implementaciones de las reglas) y resuelve todo el
+   lote en una query en vez de 3 por host. Es lo que signaling debe usar para
+   filtrar la metadata de presencia antes de mandarla al cliente.
 
 ### Cliente (KMP)
 
-5. **Inyectar el PCM del reproductor propio en LiveKit** en lugar del micrófono.
-   Es la parte genuinamente peluda: el SDK de Android de LiveKit está pensado
-   micrófono-primero. Tiene soporte para fuentes de audio personalizadas, pero
-   hay que mirar la API exacta de la versión que se use, no asumirla — cambió
-   entre versiones. Acá va el esfuerzo de investigación del lado del cliente.
+5. ~~**Inyectar el PCM del reproductor propio en LiveKit** en lugar del
+   micrófono.~~ **Replanteado y construido en parte.** La investigación mostró
+   que la premisa original era imposible: no hay forma de publicar audio desde
+   el SDK de Android sin abrir el micrófono (ver decisión 5 arriba). La
+   arquitectura quedó así, y ya está construida salvo el pegamento:
+
+   ```
+   teléfono: TeeAudioProcessor → PlayerAudioTap → MediaCodec Opus @128kbps
+                                                       ↓ WebSocket ~128 kbps
+                                 signaling  GET /rooms/broadcast
+                                                       ↓ WriteSample, sin recodificar
+                                              room de LiveKit → oyentes
+   ```
+
+   Hecho: el tap y el codificador en `soundvibe/shared/.../data/streaming/`, y
+   el relay en `soundvibe-media/signaling/internal/relay/` con su endpoint.
+   El SFU sigue sin transcodificar, así que la capacidad sigue siendo la de más
+   abajo (limitada por red, no por CPU). Se descartó LiveKit Ingress justamente
+   por lo contrario: transcodifica con GStreamer y su propio presupuesto de
+   admisión cuenta ~2 núcleos por host, además de un issue abierto de 10-15 s de
+   demora en ingest de solo audio.
+
+   El cliente ya empuja los frames: `BroadcastClient` (Ktor, en `commonMain`) y
+   `Broadcaster`, que junta tap + codificador + socket. `/rooms/join` ya solo
+   emite tokens de oyente, y entrar al room propio responde 409: el relay ya está
+   ahí con la identidad del host, y dos participantes con la misma identidad se
+   pisan.
+
+   **`minSdk` subido de 24 a 29** (2026-08-12), porque `MediaCodec` ganó el
+   codificador de Opus en Android 10 y la alternativa era empaquetar libopus por
+   NDK — el mismo trabajo de C++/JNI que se estaba evitando, por menos.
+
+   El lado del oyente también está: `TuneInSession`, un suscriptor común de
+   LiveKit, con una máquina de estados chica (Connecting / Listening / HostLeft /
+   Failed) porque "el host paró" y "la app se rompió" suenan igual — a silencio —
+   y hay que poder distinguirlos en la UI.
+
+   **Trampa encontrada y cerrada:** el SDK de Android de LiveKit declara
+   `RECORD_AUDIO` y `CAMERA` en su propio manifest (es la misma librería de
+   videollamadas). El merge los habría metido en la app y la ficha de la tienda
+   habría avisado que un reproductor de música quiere micrófono y cámara —
+   justo lo que no se quiere. El manifest de `androidApp` los saca con
+   `tools:node="remove"`, y está verificado sobre el manifest fusionado (debug y
+   release): no aparecen. Sí entra `MODIFY_AUDIO_SETTINGS`, que es normal y no
+   pide nada.
+
+   Falta para que se escuche: que la UI llame a `Broadcaster.start()` y a
+   `TuneInSession.start()` con la URL y el access token (necesita la capa HTTP).
 
 ## Casos que hay que manejar (hoy nadie los cubre)
 

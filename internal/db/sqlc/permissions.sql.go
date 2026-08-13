@@ -12,6 +12,65 @@ import (
 	"github.com/google/uuid"
 )
 
+const batchListeningInputs = `-- name: BatchListeningInputs :many
+SELECT h.id AS host_id,
+       h.share_default,
+       EXISTS (
+           SELECT 1 FROM friendships f
+           WHERE f.status = 'accepted'
+             AND ((f.requester_id = h.id AND f.addressee_id = $1)
+               OR (f.requester_id = $1 AND f.addressee_id = h.id))
+       ) AS are_friends,
+       e.excluded AS exception_excluded
+FROM users h
+LEFT JOIN listening_share_exceptions e
+       ON e.user_id = h.id AND e.friend_id = $1
+WHERE h.id = ANY($2::uuid[])
+`
+
+type BatchListeningInputsParams struct {
+	ListenerID uuid.UUID
+	HostIds    []uuid.UUID
+}
+
+type BatchListeningInputsRow struct {
+	HostID            uuid.UUID
+	ShareDefault      string
+	AreFriends        bool
+	ExceptionExcluded *bool
+}
+
+// Resuelve de una sola vez los tres datos que necesita la decision de permiso
+// (amistad, share_default del host y excepcion para el oyente) para una lista
+// de hosts. Sin esto la pantalla de amigos costaria 3 queries por host.
+//
+// Los hosts inexistentes simplemente no vuelven en el resultado; quien llama los
+// trata como "sin amistad", igual que el endpoint individual.
+func (q *Queries) BatchListeningInputs(ctx context.Context, arg BatchListeningInputsParams) ([]BatchListeningInputsRow, error) {
+	rows, err := q.db.Query(ctx, batchListeningInputs, arg.ListenerID, arg.HostIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchListeningInputsRow{}
+	for rows.Next() {
+		var i BatchListeningInputsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.ShareDefault,
+			&i.AreFriends,
+			&i.ExceptionExcluded,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteShareException = `-- name: DeleteShareException :execrows
 DELETE FROM listening_share_exceptions
 WHERE user_id = $1 AND friend_id = $2

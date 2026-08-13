@@ -140,6 +140,7 @@ se deniega igual y la fila quedaria sin efecto.
 | Metodo | Ruta | Auth | Descripcion |
 |---|---|---|---|
 | GET | `/internal/listening-permission?host={id}&listener={id}` | `X-Internal-Api-Key` | 200 si puede escuchar, 403 si no |
+| POST | `/internal/listening-permissions` | `X-Internal-Api-Key` | Lo mismo para varios hosts de una vez |
 | POST | `/internal/introspect` | `X-Internal-Api-Key` | Resuelve un access token a `{user_id, username, share_default}` |
 
 Es comunicacion servicio-a-servicio: **no acepta JWT de usuario**, solo la API
@@ -173,6 +174,39 @@ El host consultandose a si mismo siempre puede (`self`), incluso con el
 compartir apagado: es su propia actividad, por ejemplo al reconectar desde otro
 dispositivo. Un `share_default` desconocido **falla cerrado** (500), nunca
 permite por defecto.
+
+#### Consulta en lote
+
+La pantalla de amigos necesita saber de cuales de sus amigos activos puede
+mostrar actividad, y se refresca seguido. Preguntar de a uno serian N llamadas
+HTTP y 3N queries cada vez, asi que hay una version en lote:
+
+```bash
+curl -s -X POST -H "X-Internal-Api-Key: $INTERNAL_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "{\"listener\":\"$LISTENER_ID\",\"hosts\":[\"$HOST_A\",\"$HOST_B\"]}" \
+  localhost:8091/internal/listening-permissions
+# {"listener":"...","results":[
+#   {"host_id":"...","allowed":true,"reason":"default_all_friends"},
+#   {"host_id":"...","allowed":false,"reason":"explicitly_excluded"}]}
+```
+
+Aplica **exactamente las mismas reglas** que el endpoint individual — la logica
+de decision vive en una sola funcion que ambos comparten, para que no puedan
+divergir; hay un test que compara las dos rutas sobre toda la matriz. Detalles:
+
+- Responde siempre **200**: el resultado es una mezcla de permitidos y
+  denegados, el status no puede representarlo. La decision va en cada elemento.
+- El resultado conserva el **orden de llegada** de `hosts`, deduplicado.
+- Un host inexistente se responde `not_friends`, sin revelar si la cuenta
+  existe.
+- `hosts` vacio devuelve `results: []`; mas de **200** hosts se rechaza con 400.
+- Va por POST y no por query string porque 200 UUIDs son ~7 KB.
+
+La metadata de presencia tiene que pasar por este filtro **antes** de salir
+hacia el cliente: si la pantalla de amigos muestra "Ana esta escuchando X" a
+alguien que Ana excluyo, se filtro su actividad por la UI mientras se bloqueaba
+su audio con cuidado.
 
 ### Revocacion en vivo
 
