@@ -18,6 +18,7 @@ import (
 	"github.com/soundvibe/core/internal/friendships"
 	"github.com/soundvibe/core/internal/httpx"
 	"github.com/soundvibe/core/internal/permissions"
+	"github.com/soundvibe/core/internal/push"
 	"github.com/soundvibe/core/internal/revocation"
 	"github.com/soundvibe/core/internal/users"
 )
@@ -47,6 +48,8 @@ func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
 	usersHandler := users.NewHandler(users.NewService(q, revoker), authMiddleware)
 	friendshipsHandler := friendships.NewHandler(friendships.NewService(q, revoker), authMiddleware)
 	permissionsHandler := permissions.NewHandler(permissions.NewService(q, revoker), authMiddleware)
+	pushHandler := push.NewHandler(
+		push.NewService(q, newPushSender(cfg), cfg.LiveNoticeCooldown), authMiddleware)
 
 	r := chi.NewRouter()
 
@@ -78,6 +81,8 @@ func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
 	r.Mount("/users", usersHandler.Routes())
 	r.Mount("/friendships", friendshipsHandler.Routes())
 	r.Mount("/permissions", permissionsHandler.Routes())
+	r.Mount("/devices", pushHandler.DeviceRoutes())
+	r.Mount("/notifications", pushHandler.NotificationRoutes())
 
 	// Rutas servicio-a-servicio: las consume soundvibe-media/signaling con la
 	// API key compartida, nunca un cliente final con JWT.
@@ -85,6 +90,7 @@ func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
 		r.Use(auth.InternalAPIKeyMiddleware(cfg.InternalAPIKey))
 		authHandler.RegisterInternal(r)
 		permissionsHandler.RegisterInternal(r)
+		pushHandler.RegisterInternal(r)
 	})
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +102,31 @@ func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
 	})
 
 	return r
+}
+
+// newPushSender arma el enviador de avisos, o el que no hace nada si no hay
+// credenciales.
+//
+// Mismo criterio que la revocacion en vivo: la mitad social degrada sola en vez
+// de impedir que el servicio arranque. Unas credenciales presentes pero
+// invalidas si son un error de despliegue, y ahi se avisa fuerte — pero
+// tampoco tumban el servicio, porque el resto de la API (login, amigos,
+// permisos) no tiene nada que ver con esto.
+func newPushSender(cfg config.Config) push.Sender {
+	if len(cfg.FCMCredentials) == 0 {
+		slog.Warn("FCM_CREDENTIALS_FILE / FCM_CREDENTIALS_JSON sin configurar: los avisos push " +
+			"quedan deshabilitados, nadie se entera cuando un amigo empieza a compartir")
+		return push.Disabled{}
+	}
+
+	sender, err := push.NewFCM(cfg.FCMCredentials)
+	if err != nil {
+		slog.Error("credenciales de FCM invalidas: los avisos push quedan deshabilitados",
+			"error", err)
+		return push.Disabled{}
+	}
+	sender.LogStartup()
+	return sender
 }
 
 type healthResponse struct {

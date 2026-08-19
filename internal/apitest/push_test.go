@@ -1,0 +1,344 @@
+package apitest_test
+
+import (
+	"context"
+	"net/http"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/soundvibe/core/internal/db/sqlc"
+	"github.com/soundvibe/core/internal/push"
+)
+
+// Estos tests viven en apitest y no en internal/push a proposito: la BD de test
+// se comparte entre paquetes, y `go test ./...` los corre en paralelo. Un
+// segundo paquete truncando las tablas mientras este escribe deja fallos
+// intermitentes imposibles de leer — se vio pasar, con una foreign key que
+// apuntaba a un usuario que otro paquete acababa de borrar.
+//
+// El armado va por HTTP, como lo haria la app; la unica parte que se llama
+// directo es el envio, porque el enviador real es FCM y hace falta uno falso
+// para poder mirar a quien le habria mandado.
+
+// fakeSender guarda a que tokens se mando, y puede fingir que alguno esta
+// muerto para ejercitar la limpieza.
+type fakeSender struct {
+	mu   sync.Mutex
+	sent []string
+	dead map[string]bool
+}
+
+func newFakeSender(dead ...string) *fakeSender {
+	s := &fakeSender{dead: map[string]bool{}}
+	for _, token := range dead {
+		s.dead[token] = true
+	}
+	return s
+}
+
+func (s *fakeSender) Send(_ context.Context, token string, _ push.Notification) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dead[token] {
+		return push.ErrTokenGone
+	}
+	s.sent = append(s.sent, token)
+	return nil
+}
+
+func (s *fakeSender) tokens() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]string(nil), s.sent...)
+	sort.Strings(out)
+	return out
+}
+
+// pushService arma el servicio contra la misma BD que el harness.
+func (h *harness) pushService(sender push.Sender, cooldown time.Duration) *push.Service {
+	h.t.Helper()
+	return push.NewService(sqlc.New(h.pool), sender, cooldown)
+}
+
+// registerDevice da de alta un token por la API, como hace la app al arrancar.
+func (h *harness) registerDevice(u testUser, token string) {
+	h.t.Helper()
+	h.do(http.MethodPost, "/devices",
+		map[string]any{"token": token, "platform": "android"},
+		withToken(u.AccessToken),
+	).expectStatus(http.StatusNoContent)
+}
+
+// muteLiveNotices apaga los avisos de un amigo, por la API.
+func (h *harness) muteLiveNotices(u testUser, hostID uuid.UUID) {
+	h.t.Helper()
+	h.do(http.MethodPut, "/notifications/mutes/"+hostID.String(), nil,
+		withToken(u.AccessToken),
+	).expectStatus(http.StatusNoContent)
+}
+
+// TestLiveNoticeRespetaPermisosYSilencios es el test que importa: un aviso no
+// puede salir hacia alguien que no tiene permiso de escuchar al host, ni hacia
+// alguien que apago los avisos de ese amigo en particular.
+func TestLiveNoticeRespetaPermisosYSilencios(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	host := h.register("host")
+
+	// Amigo comun: tiene que recibirlo.
+	amigo := h.register("amigo")
+	h.befriend(host, amigo)
+	h.registerDevice(amigo, "token-amigo")
+
+	// Excluido por el host: no puede escucharlo, asi que tampoco puede
+	// enterarse de que empezo.
+	excluido := h.register("excluido")
+	h.befriend(host, excluido)
+	h.setException(host, excluido.ID, true)
+	h.registerDevice(excluido, "token-excluido")
+
+	// Puede escucharlo, pero pidio que no le avisen.
+	silencioso := h.register("silencioso")
+	h.befriend(host, silencioso)
+	h.muteLiveNotices(silencioso, host.ID)
+	h.registerDevice(silencioso, "token-silencioso")
+
+	// Ni siquiera es amigo.
+	desconocido := h.register("desconocido")
+	h.registerDevice(desconocido, "token-desconocido")
+
+	sender := newFakeSender()
+	svc := h.pushService(sender, 45*time.Minute)
+
+	result, err := svc.NotifyLive(ctx, push.LiveInput{
+		HostID: host.ID, Username: host.Username, Title: "So What",
+	})
+	if err != nil {
+		t.Fatalf("NotifyLive: %v", err)
+	}
+	if !result.Claimed {
+		t.Fatal("el primer aviso de un host tiene que pasar el antirrebote")
+	}
+
+	got := sender.tokens()
+	if len(got) != 1 || got[0] != "token-amigo" {
+		t.Errorf("tokens avisados = %v, solo el amigo con permiso y sin silencio deberia recibirlo", got)
+	}
+}
+
+func TestLiveNoticeNoAvisaDosVecesDentroDelCooldown(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	host := h.register("host")
+	amigo := h.register("amigo")
+	h.befriend(host, amigo)
+	h.registerDevice(amigo, "token-amigo")
+
+	sender := newFakeSender()
+	svc := h.pushService(sender, 45*time.Minute)
+
+	if _, err := svc.NotifyLive(ctx, push.LiveInput{HostID: host.ID, Title: "So What"}); err != nil {
+		t.Fatalf("primer aviso: %v", err)
+	}
+
+	// El caso real: el telefono pierde la red, reconecta y abre otro socket de
+	// presencia. Sin el antirrebote, cada tunel del subte serian avisos nuevos
+	// para todos sus amigos.
+	result, err := svc.NotifyLive(ctx, push.LiveInput{HostID: host.ID, Title: "Blue in Green"})
+	if err != nil {
+		t.Fatalf("segundo aviso: %v", err)
+	}
+	if result.Claimed {
+		t.Error("el segundo aviso dentro del cooldown no deberia salir")
+	}
+	if got := sender.tokens(); len(got) != 1 {
+		t.Errorf("tokens avisados = %v, se esperaba uno solo", got)
+	}
+}
+
+func TestLiveNoticeVuelveAAvisarPasadoElCooldown(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	host := h.register("host")
+	amigo := h.register("amigo")
+	h.befriend(host, amigo)
+	h.registerDevice(amigo, "token-amigo")
+
+	sender := newFakeSender()
+	// Cooldown de cero: el aviso siguiente ya esta habilitado.
+	svc := h.pushService(sender, 0)
+
+	for i := range 2 {
+		result, err := svc.NotifyLive(ctx, push.LiveInput{HostID: host.ID, Title: "So What"})
+		if err != nil {
+			t.Fatalf("aviso %d: %v", i+1, err)
+		}
+		if !result.Claimed {
+			t.Fatalf("aviso %d: sin cooldown los dos tienen que pasar", i+1)
+		}
+	}
+}
+
+func TestLiveNoticeBorraLosTokensMuertos(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	host := h.register("host")
+	amigo := h.register("amigo")
+	h.befriend(host, amigo)
+	// Dos telefonos, uno con la app desinstalada.
+	h.registerDevice(amigo, "token-vivo")
+	h.registerDevice(amigo, "token-muerto")
+
+	sender := newFakeSender("token-muerto")
+	svc := h.pushService(sender, 45*time.Minute)
+
+	result, err := svc.NotifyLive(ctx, push.LiveInput{HostID: host.ID, Title: "So What"})
+	if err != nil {
+		t.Fatalf("NotifyLive: %v", err)
+	}
+	if result.Dropped != 1 {
+		t.Errorf("descartados = %d, se esperaba 1", result.Dropped)
+	}
+
+	remaining, err := sqlc.New(h.pool).ListDeviceTokensForUsers(ctx, []uuid.UUID{amigo.ID})
+	if err != nil {
+		t.Fatalf("ListDeviceTokensForUsers: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].Token != "token-vivo" {
+		t.Errorf("tokens restantes = %v, el muerto tenia que borrarse", remaining)
+	}
+}
+
+func TestRegistrarDispositivoMueveElTokenDeCuenta(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	primero := h.register("primero")
+	segundo := h.register("segundo")
+
+	// El mismo telefono, dos personas que se turnan la app. FCM devuelve el
+	// mismo token, y la fila tiene que cambiar de duenio en vez de duplicarse:
+	// si no, el primero seguiria recibiendo avisos en un telefono que ya no usa.
+	h.registerDevice(primero, "token-compartido")
+	h.registerDevice(segundo, "token-compartido")
+
+	q := sqlc.New(h.pool)
+
+	delPrimero, err := q.ListDeviceTokensForUsers(ctx, []uuid.UUID{primero.ID})
+	if err != nil {
+		t.Fatalf("ListDeviceTokensForUsers: %v", err)
+	}
+	if len(delPrimero) != 0 {
+		t.Errorf("el primer usuario conserva %d tokens, se esperaba ninguno", len(delPrimero))
+	}
+
+	delSegundo, err := q.ListDeviceTokensForUsers(ctx, []uuid.UUID{segundo.ID})
+	if err != nil {
+		t.Fatalf("ListDeviceTokensForUsers: %v", err)
+	}
+	if len(delSegundo) != 1 {
+		t.Errorf("el segundo usuario tiene %d tokens, se esperaba 1", len(delSegundo))
+	}
+}
+
+func TestBajaDeDispositivoNoBorraElDeOtro(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	duenio := h.register("duenio")
+	ajeno := h.register("ajeno")
+	h.registerDevice(duenio, "token-del-duenio")
+
+	// Conocer un token no puede alcanzar para dar de baja el telefono de otro.
+	h.do(http.MethodDelete, "/devices/token-del-duenio", nil,
+		withToken(ajeno.AccessToken),
+	).expectStatus(http.StatusNoContent)
+
+	remaining, err := sqlc.New(h.pool).ListDeviceTokensForUsers(ctx, []uuid.UUID{duenio.ID})
+	if err != nil {
+		t.Fatalf("ListDeviceTokensForUsers: %v", err)
+	}
+	if len(remaining) != 1 {
+		t.Error("el token del duenio no deberia haberse borrado")
+	}
+}
+
+func TestDispositivosYSilenciosNecesitanSesion(t *testing.T) {
+	h := newHarness(t)
+	otro := h.register("otro")
+
+	// Los tokens de dispositivo son de una cuenta, no del telefono: sin sesion
+	// no hay a quien atarlos.
+	h.do(http.MethodPost, "/devices",
+		map[string]any{"token": "token-sin-sesion", "platform": "android"},
+	).expectStatus(http.StatusUnauthorized)
+
+	h.do(http.MethodPut, "/notifications/mutes/"+otro.ID.String(), nil).
+		expectStatus(http.StatusUnauthorized)
+}
+
+func TestRegistrarDispositivoRechazaPlataformaDesconocida(t *testing.T) {
+	h := newHarness(t)
+	u := h.register("usuario")
+
+	h.do(http.MethodPost, "/devices",
+		map[string]any{"token": "token-x", "platform": "symbian"},
+		withToken(u.AccessToken),
+	).expectStatus(http.StatusUnprocessableEntity)
+}
+
+func TestSilenciarYVolverAActivar(t *testing.T) {
+	h := newHarness(t)
+	u := h.register("usuario")
+	amigo := h.register("amigo")
+
+	h.muteLiveNotices(u, amigo.ID)
+
+	var body struct {
+		Mutes []struct {
+			HostID   uuid.UUID `json:"host_id"`
+			Username string    `json:"username"`
+		} `json:"mutes"`
+	}
+	h.do(http.MethodGet, "/notifications/mutes", nil, withToken(u.AccessToken)).
+		expectStatus(http.StatusOK).decode(&body)
+
+	if len(body.Mutes) != 1 || body.Mutes[0].HostID != amigo.ID {
+		t.Fatalf("silencios = %+v, se esperaba solo el amigo", body.Mutes)
+	}
+
+	// Silenciar dos veces no puede fallar: la app no lleva la cuenta de si ya
+	// lo hizo.
+	h.muteLiveNotices(u, amigo.ID)
+
+	h.do(http.MethodDelete, "/notifications/mutes/"+amigo.ID.String(), nil,
+		withToken(u.AccessToken)).expectStatus(http.StatusNoContent)
+
+	// Y quitar uno que no estaba es un 404, no un borrado silencioso.
+	h.do(http.MethodDelete, "/notifications/mutes/"+amigo.ID.String(), nil,
+		withToken(u.AccessToken)).expectStatus(http.StatusNotFound)
+}
+
+func TestAvisoInternoNecesitaLaApiKey(t *testing.T) {
+	h := newHarness(t)
+	host := h.register("host")
+
+	// Sin la clave interna: es la ruta que dispara un push a todos los amigos
+	// de alguien, y no puede quedar al alcance de un cliente cualquiera.
+	h.do(http.MethodPost, "/internal/live-notification",
+		map[string]any{"host_id": host.ID, "username": host.Username, "title": "So What"},
+	).expectStatus(http.StatusUnauthorized)
+
+	h.do(http.MethodPost, "/internal/live-notification",
+		map[string]any{"host_id": host.ID, "username": host.Username, "title": "So What"},
+		withInternalKey(testInternalAPIKey),
+	).expectStatus(http.StatusAccepted)
+}

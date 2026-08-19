@@ -213,17 +213,18 @@ func (s *Service) CanListen(ctx context.Context, hostID, listenerID uuid.UUID) (
 		excluded = &exception.Excluded
 	}
 
-	return applyShareDefault(host.ShareDefault, excluded)
+	return ApplyShareDefault(host.ShareDefault, excluded)
 }
 
-// applyShareDefault es la parte de la decision que depende solo del
+// ApplyShareDefault es la parte de la decision que depende solo del
 // share_default del host y de la excepcion para ese oyente (nil si no hay).
 // Asume que la amistad ya fue verificada.
 //
-// Vive aparte porque la comparten CanListen y CanListenBatch: si cada camino
-// reimplementara las reglas podrian divergir, y la version en lote es
-// justamente la que alimenta la pantalla de amigos.
-func applyShareDefault(shareDefault string, excluded *bool) (Decision, error) {
+// Vive aparte porque la comparten CanListen, CanListenBatch y el paquete push,
+// que resuelve a quien avisarle que un amigo empezo a compartir: si cada camino
+// reimplementara las reglas podrian divergir, y la peor forma de divergir es un
+// aviso que sale hacia alguien que justamente dijo que no.
+func ApplyShareDefault(shareDefault string, excluded *bool) (Decision, error) {
 	switch shareDefault {
 	case users.ShareNobody:
 		return Decision{Allowed: false, Reason: ReasonSharingDisabled}, nil
@@ -327,5 +328,5 @@ func (s *Service) decideFromRow(
 		return Decision{Allowed: false, Reason: ReasonNotFriends}, nil
 	}
 
-	return applyShareDefault(row.ShareDefault, row.ExceptionExcluded)
+	return ApplyShareDefault(row.ShareDefault, row.ExceptionExcluded)
 }

@@ -202,6 +202,35 @@ Permisos, porque ahi viven todos los secretos:
 chmod 600 ~/soundvibe-core/.env ~/soundvibe-media/.env
 ```
 
+### Credenciales de FCM (avisos push)
+
+Son las que firman los envios a Firebase Cloud Messaging para avisarle a alguien
+que un amigo se puso a compartir musica. **No** es el `google-services.json` que
+lleva la app: ese es publico y viaja dentro del APK. Esta es la clave privada de
+una cuenta de servicio.
+
+En la consola de Firebase, sobre el proyecto de la app:
+
+1. Configuracion del proyecto -> **Cuentas de servicio**.
+2. **Generar nueva clave privada** -> se descarga un JSON.
+3. Comprobar que esa cuenta tenga el rol **Firebase Cloud Messaging API Admin**
+   (Google Cloud -> IAM). Sin el, los envios vuelven 403 y el log lo dice.
+
+Subirlo al VPS a la ruta que espera el compose, y dejarlo solo legible:
+
+```bash
+mkdir -p ~/soundvibe-core/secrets
+scp soundvibe-firebase-adminsdk.json     soundvibe@<IP>:~/soundvibe-core/secrets/fcm-service-account.json
+chmod 600 ~/soundvibe-core/secrets/fcm-service-account.json
+```
+
+> El archivo tiene que existir **antes** del primer `docker compose up`. Docker
+> crea un directorio cuando el origen de un bind mount no existe, y despues el
+> servicio lee un directorio donde esperaba un JSON.
+
+Sin esto core arranca igual y lo avisa en el log: los avisos push quedan
+apagados y todo lo demas —login, amigos, permisos, tune in— sigue funcionando.
+
 ---
 
 ## 5. Levantar soundvibe-core
@@ -448,6 +477,10 @@ make migrate-down    # revierte una sola migracion
 | `no se pudo avisar a signaling` en el log | El cambio se guardo igual; revisar que signaling este arriba y en la misma red |
 | Conecta al room pero no hay audio | Firewall UDP; ver tabla del paso 8.2 |
 | `relation "users" does not exist` | Faltan las migraciones: `make migrate-up` |
+| Nadie recibe el aviso de "un amigo esta escuchando" | Falta `FCM_CREDENTIALS_FILE`; core lo avisa al arrancar. Si esta, mirar `avisos push habilitados` en el log y que el `proyecto_firebase` sea el correcto |
+| `FCM respondio 403` en el log | La cuenta de servicio no tiene el rol Firebase Cloud Messaging API Admin |
+| Llega el aviso pero no se ve la notificacion | El `channel_id` del servidor (`friends_live`) no coincide con el canal que crea la app; Android la descarta sin decir nada |
+| Un amigo recibe avisos de mas | `LIVE_NOTICE_COOLDOWN_MINUTES` muy bajo, o el telefono del host reconectando seguido |
 
 Logs en vivo:
 

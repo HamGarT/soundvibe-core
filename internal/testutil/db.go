@@ -31,6 +31,9 @@ import (
 
 // Todas las tablas en orden de borrado seguro (las hijas primero).
 var allTables = []string{
+	"live_notification_mutes",
+	"live_notices",
+	"device_tokens",
 	"listening_share_exceptions",
 	"refresh_tokens",
 	"friendships",

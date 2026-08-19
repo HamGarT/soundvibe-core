@@ -30,6 +30,24 @@ type Config struct {
 	// entrar al room. Se avisa en el log al arrancar.
 	SignalingInternalURL string
 
+	// FCMCredentials es el JSON de la cuenta de servicio de Firebase con el que
+	// se firman los envios a FCM. Se carga de FCM_CREDENTIALS_FILE (un archivo
+	// montado, que es lo que hace el compose) o de FCM_CREDENTIALS_JSON (el
+	// contenido pegado, para un PaaS que solo ofrece variables).
+	//
+	// Opcional: vacia deja los avisos push deshabilitados y el servicio arranca
+	// igual. Registrar dispositivos y silenciar amigos siguen andando; lo unico
+	// que no pasa es el envio. Se avisa en el log al arrancar.
+	FCMCredentials []byte
+
+	// LiveNoticeCooldown es cuanto tiene que pasar entre dos avisos de "empezo
+	// a compartir" del mismo host.
+	//
+	// Es el numero que decide si esta funcion se quiere o se desinstala: sin el,
+	// un telefono que entra y sale de cobertura le manda un aviso a todos sus
+	// amigos cada vez que reconecta.
+	LiveNoticeCooldown time.Duration
+
 	// Rate limit por IP de /auth/login y /auth/register. Configurable porque
 	// los tests de integracion necesitan un limite alto: todos sus requests
 	// salen de la misma IP.
@@ -78,6 +96,18 @@ func Load() (Config, error) {
 		InternalAPIKey:       os.Getenv("INTERNAL_API_KEY"),
 		SignalingInternalURL: strings.TrimRight(strings.TrimSpace(os.Getenv("SIGNALING_INTERNAL_URL")), "/"),
 	}
+
+	credentials, err := loadFCMCredentials()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FCMCredentials = credentials
+
+	cooldownMinutes, err := envInt("LIVE_NOTICE_COOLDOWN_MINUTES", 45)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.LiveNoticeCooldown = time.Duration(cooldownMinutes) * time.Minute
 
 	maxConns, err := envInt("CORE_DB_MAX_CONNS", 10)
 	if err != nil {
@@ -134,6 +164,29 @@ func Load() (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// loadFCMCredentials lee las credenciales de la cuenta de servicio, del
+// archivo o de la variable, lo que este configurado.
+//
+// El archivo gana si estan los dos: es la forma segura — un secreto montado no
+// sale en `docker inspect` ni en el log de arranque de un orquestador, y una
+// variable de entorno si.
+func loadFCMCredentials() ([]byte, error) {
+	if path := strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_FILE")); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			// Configurar la ruta y que no exista es un error de despliegue, no
+			// una eleccion de no usar push: arrancar en silencio sin avisos
+			// seria descubrirlo semanas despues.
+			return nil, fmt.Errorf("no se pudo leer FCM_CREDENTIALS_FILE (%s): %w", path, err)
+		}
+		return raw, nil
+	}
+	if raw := strings.TrimSpace(os.Getenv("FCM_CREDENTIALS_JSON")); raw != "" {
+		return []byte(raw), nil
+	}
+	return nil, nil
 }
 
 func env(key, fallback string) string {

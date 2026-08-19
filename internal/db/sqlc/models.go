@@ -10,6 +10,14 @@ import (
 	"github.com/google/uuid"
 )
 
+type DeviceToken struct {
+	Token     string
+	UserID    uuid.UUID
+	Platform  string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
 type Friendship struct {
 	ID          uuid.UUID
 	RequesterID uuid.UUID
@@ -23,6 +31,17 @@ type ListeningShareException struct {
 	UserID    uuid.UUID
 	FriendID  uuid.UUID
 	Excluded  bool
+	CreatedAt time.Time
+}
+
+type LiveNotice struct {
+	HostID     uuid.UUID
+	NotifiedAt time.Time
+}
+
+type LiveNotificationMute struct {
+	UserID    uuid.UUID
+	HostID    uuid.UUID
 	CreatedAt time.Time
 }
 

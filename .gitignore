@@ -3,6 +3,12 @@
 .env.*
 !.env.example
 
+# Credenciales montadas en el contenedor (la clave de la cuenta de servicio de
+# Firebase). El directorio se versiona vacio para que el bind mount del compose
+# no cree un directorio en lugar del archivo.
+/secrets/*
+!/secrets/.gitkeep
+
 # Binarios de build.
 #
 # OJO: aca NO va un patron `server` pelado. Sin barra, git lo aplica a

@@ -43,6 +43,16 @@ services:
       # Docker).
       CORE_DB_HOST: core-db
       CORE_DB_PORT: 5432
+    volumes:
+      # La clave de la cuenta de servicio de Firebase, montada de solo lectura
+      # en la ruta que espera FCM_CREDENTIALS_FILE. Un archivo y no una variable
+      # de entorno: el env de un contenedor se lee entero con `docker inspect`.
+      #
+      # Si el archivo no existe, el servicio arranca igual y deja los avisos
+      # push apagados avisandolo en el log — pero ojo, el bind mount de un
+      # archivo inexistente hace que Docker cree un *directorio* con ese
+      # nombre, asi que conviene crearlo (aunque sea vacio) antes del primer up.
+      - ./secrets/fcm-service-account.json:/run/secrets/fcm-service-account.json:ro
     ports:
       # Solo loopback: en produccion el unico que entra desde afuera es el
       # reverse proxy (Caddy, que corre host-networked y alcanza 127.0.0.1 sin

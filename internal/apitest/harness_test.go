@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/soundvibe/core/internal/config"
 	"github.com/soundvibe/core/internal/httpserver"
@@ -97,6 +98,11 @@ type harness struct {
 	t         *testing.T
 	server    *httptest.Server
 	signaling *fakeSignaling
+	// pool es la misma BD contra la que corre el servidor. Se guarda —en vez de
+	// que cada test la pida por su cuenta— porque testutil.Pool trunca las
+	// tablas al devolverla, y pedirla dos veces borraria lo que el harness ya
+	// habia creado.
+	pool *pgxpool.Pool
 }
 
 func newHarness(t *testing.T) *harness {
@@ -135,7 +141,7 @@ func newHarnessWithSignalingURL(t *testing.T, signalingURL string) *harness {
 	server := httptest.NewServer(httpserver.New(cfg, pool))
 	t.Cleanup(server.Close)
 
-	return &harness{t: t, server: server}
+	return &harness{t: t, server: server, pool: pool}
 }
 
 // configWithSecret arma una config de JWT con otro secreto de firma, para
