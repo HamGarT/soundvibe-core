@@ -9,6 +9,8 @@ package friendships
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/soundvibe/core/internal/db/sqlc"
 	"github.com/soundvibe/core/internal/httpx"
+	"github.com/soundvibe/core/internal/permissions"
 	"github.com/soundvibe/core/internal/revocation"
 )
 
@@ -70,6 +73,21 @@ type Friend struct {
 	DisplayName  *string   `json:"display_name"`
 	AvatarURL    *string   `json:"avatar_url"`
 	FriendsSince time.Time `json:"friends_since"`
+	// LastPlayed es lo ultimo que se le escucho, o nil si nunca compartio nada
+	// —o si quien pregunta no tiene permiso para verlo.
+	LastPlayed *LastPlayed `json:"last_played,omitempty"`
+}
+
+// LastPlayed es la ultima cancion que un amigo compartio.
+//
+// Se omite entero cuando no corresponde mostrarlo, en vez de mandar campos
+// vacios: "no hay nada que contar" y "no podes ver esto" se ven igual del lado
+// del cliente, que es exactamente lo que tiene que pasar.
+type LastPlayed struct {
+	Title    string    `json:"title"`
+	Artist   string    `json:"artist"`
+	Album    string    `json:"album"`
+	PlayedAt time.Time `json:"played_at"`
 }
 
 // PendingRequest es una solicitud recibida y todavia sin responder.
@@ -244,10 +262,100 @@ func (s *Service) List(ctx context.Context, userID uuid.UUID) ([]Friend, error) 
 			DisplayName:  row.DisplayName,
 			AvatarURL:    row.AvatarUrl,
 			FriendsSince: row.FriendsSince,
+			LastPlayed:   lastPlayedFor(ctx, row),
 		})
 	}
 	return friends, nil
 }
+
+// lastPlayedFor decide si este usuario puede ver lo ultimo que escucho ese
+// amigo, y lo arma si corresponde.
+//
+// Es el mismo permiso que gobierna la escucha en vivo, y tiene que serlo: lo
+// que alguien escucho hace una hora no es menos privado que lo que suena ahora,
+// y un usuario que se saco de la lista de otro esperaria dejar de ver las dos
+// cosas al mismo tiempo.
+//
+// Ojo con lo que NO se filtra aca: la amistad, porque la query ya solo devuelve
+// amistades aceptadas.
+func lastPlayedFor(ctx context.Context, row sqlc.ListFriendsRow) *LastPlayed {
+	if row.LastPlayedTitle == nil || row.LastPlayedAt == nil {
+		return nil
+	}
+
+	decision, err := permissions.ApplyShareDefault(row.ShareDefault, row.ExceptionExcluded)
+	if err != nil {
+		// Un share_default corrupto se falla cerrado, igual que en el permiso
+		// de escucha: ante la duda no se muestra.
+		slog.ErrorContext(ctx, "no se pudo decidir el permiso de last_played",
+			"amigo", row.UserID, "error", err)
+		return nil
+	}
+	if !decision.Allowed {
+		return nil
+	}
+
+	return &LastPlayed{
+		Title:    *row.LastPlayedTitle,
+		Artist:   derefOr(row.LastPlayedArtist, ""),
+		Album:    derefOr(row.LastPlayedAlbum, ""),
+		PlayedAt: *row.LastPlayedAt,
+	}
+}
+
+func derefOr(value *string, fallback string) string {
+	if value == nil {
+		return fallback
+	}
+	return *value
+}
+
+// RecordLastPlayed guarda lo que un usuario esta escuchando ahora como su
+// ultima cancion.
+//
+// Lo llama signaling cuando cambia el tema de un host, no en cada latido: un
+// tema dura minutos y el latido son quince segundos, asi que escribir por
+// latido serian cuatro veces mas escrituras para guardar lo mismo.
+//
+// Solo llega lo que el usuario compartio: el socket de presencia se abre unicamente
+// con SHARE encendido, asi que la musica escuchada con el compartir apagado no
+// pasa por aca.
+func (s *Service) RecordLastPlayed(ctx context.Context, userID uuid.UUID, in LastPlayedInput) error {
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		// Un anuncio sin titulo no tiene nada que guardar, y pisar lo anterior
+		// con vacio seria perder el dato bueno que ya estaba.
+		return httpx.BadRequest("title es obligatorio")
+	}
+	if len(title) > maxTrackFieldLength ||
+		len(in.Artist) > maxTrackFieldLength ||
+		len(in.Album) > maxTrackFieldLength {
+		return httpx.BadRequest("los datos de la cancion son demasiado largos")
+	}
+
+	err := s.q.UpsertLastPlayed(ctx, sqlc.UpsertLastPlayedParams{
+		UserID: userID,
+		Title:  title,
+		Artist: strings.TrimSpace(in.Artist),
+		Album:  strings.TrimSpace(in.Album),
+	})
+	if err != nil {
+		return httpx.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
+// LastPlayedInput es el body de POST /internal/last-played.
+type LastPlayedInput struct {
+	UserID uuid.UUID `json:"user_id" validate:"required"`
+	Title  string    `json:"title" validate:"required"`
+	Artist string    `json:"artist"`
+	Album  string    `json:"album"`
+}
+
+// maxTrackFieldLength acota los tags que llegan del telefono. Salen de
+// archivos locales, donde cualquiera puede escribir lo que quiera.
+const maxTrackFieldLength = 512
 
 // PendingReceived devuelve las solicitudes que el usuario recibio y no
 // respondio todavia.

@@ -85,3 +85,13 @@ ON CONFLICT (user_id, host_id) DO NOTHING;
 -- name: DeleteLiveMute :execrows
 DELETE FROM live_notification_mutes
 WHERE user_id = sqlc.arg('user_id') AND host_id = sqlc.arg('host_id');
+
+-- name: UpsertLastPlayed :exec
+-- Pisa la fila anterior: interesa lo ultimo, no la secuencia.
+INSERT INTO last_played (user_id, title, artist, album, played_at)
+VALUES (sqlc.arg('user_id'), sqlc.arg('title'), sqlc.arg('artist'), sqlc.arg('album'), now())
+ON CONFLICT (user_id)
+DO UPDATE SET title     = EXCLUDED.title,
+              artist    = EXCLUDED.artist,
+              album     = EXCLUDED.album,
+              played_at = now();

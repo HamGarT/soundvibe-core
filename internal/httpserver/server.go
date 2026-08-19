@@ -101,6 +101,7 @@ func NewWithPushSender(cfg config.Config, pool *pgxpool.Pool, sender push.Sender
 		r.Use(auth.InternalAPIKeyMiddleware(cfg.InternalAPIKey))
 		authHandler.RegisterInternal(r)
 		permissionsHandler.RegisterInternal(r)
+		friendshipsHandler.RegisterInternal(r)
 		pushHandler.RegisterInternal(r)
 	})
 

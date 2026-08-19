@@ -255,6 +255,34 @@ func (q *Queries) UpsertDeviceToken(ctx context.Context, arg UpsertDeviceTokenPa
 	return i, err
 }
 
+const upsertLastPlayed = `-- name: UpsertLastPlayed :exec
+INSERT INTO last_played (user_id, title, artist, album, played_at)
+VALUES ($1, $2, $3, $4, now())
+ON CONFLICT (user_id)
+DO UPDATE SET title     = EXCLUDED.title,
+              artist    = EXCLUDED.artist,
+              album     = EXCLUDED.album,
+              played_at = now()
+`
+
+type UpsertLastPlayedParams struct {
+	UserID uuid.UUID
+	Title  string
+	Artist string
+	Album  string
+}
+
+// Pisa la fila anterior: interesa lo ultimo, no la secuencia.
+func (q *Queries) UpsertLastPlayed(ctx context.Context, arg UpsertLastPlayedParams) error {
+	_, err := q.db.Exec(ctx, upsertLastPlayed,
+		arg.UserID,
+		arg.Title,
+		arg.Artist,
+		arg.Album,
+	)
+	return err
+}
+
 const upsertLiveMute = `-- name: UpsertLiveMute :exec
 INSERT INTO live_notification_mutes (user_id, host_id)
 VALUES ($1, $2)

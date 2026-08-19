@@ -56,6 +56,32 @@ func (h *Handler) sendRequest(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, r, http.StatusCreated, friendship)
 }
 
+// RegisterInternal monta las rutas servicio-a-servicio. El middleware de API
+// key lo aplica el router principal.
+func (h *Handler) RegisterInternal(r chi.Router) {
+	r.Post("/last-played", h.recordLastPlayed)
+}
+
+// recordLastPlayed lo llama signaling cuando un host cambia de tema.
+//
+// El user_id viene en el body y no de un token de usuario porque quien llama es
+// el otro servicio: ya resolvio la identidad del host al abrir el socket de
+// presencia, y pedirle que reenvie el access token del usuario solo para esto
+// seria hacer circular una credencial de mas.
+func (h *Handler) recordLastPlayed(w http.ResponseWriter, r *http.Request) {
+	var in LastPlayedInput
+	if err := httpx.DecodeAndValidate(r, &in); err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+
+	if err := h.svc.RecordLastPlayed(r.Context(), in.UserID, in); err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	httpx.JSON(w, r, http.StatusNoContent, nil)
+}
+
 // pendingSent lista las solicitudes que el usuario envio y siguen sin
 // responder. Se cancelan con la misma ruta que las rechaza.
 func (h *Handler) pendingSent(w http.ResponseWriter, r *http.Request) {

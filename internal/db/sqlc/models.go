@@ -27,6 +27,14 @@ type Friendship struct {
 	RespondedAt *time.Time
 }
 
+type LastPlayed struct {
+	UserID   uuid.UUID
+	Title    string
+	Artist   string
+	Album    string
+	PlayedAt time.Time
+}
+
 type ListeningShareException struct {
 	UserID    uuid.UUID
 	FriendID  uuid.UUID
