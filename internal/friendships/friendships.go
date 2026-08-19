@@ -271,6 +271,34 @@ func (s *Service) PendingReceived(ctx context.Context, userID uuid.UUID) ([]Pend
 	return requests, nil
 }
 
+// PendingSent son las solicitudes que este usuario envio y todavia no le
+// respondieron.
+//
+// Existe para poder cancelarlas: sin esta lista, una solicitud mandada a un
+// handle mal tipeado —o a quien no se queria— no se puede deshacer desde la
+// app, y el par queda bloqueado para siempre porque una segunda solicitud choca
+// con el indice unico. Cancelar es POST /{id}/reject, que ya sirve para las dos
+// direcciones.
+func (s *Service) PendingSent(ctx context.Context, userID uuid.UUID) ([]PendingRequest, error) {
+	rows, err := s.q.ListPendingRequestsSent(ctx, userID)
+	if err != nil {
+		return nil, httpx.ErrInternal.Wrap(err)
+	}
+
+	requests := make([]PendingRequest, 0, len(rows))
+	for _, row := range rows {
+		requests = append(requests, PendingRequest{
+			FriendshipID: row.FriendshipID,
+			UserID:       row.UserID,
+			Username:     row.Username,
+			DisplayName:  row.DisplayName,
+			AvatarURL:    row.AvatarUrl,
+			RequestedAt:  row.RequestedAt,
+		})
+	}
+	return requests, nil
+}
+
 // AreFriends indica si dos usuarios tienen una amistad aceptada. Lo usa el
 // paquete permissions.
 func (s *Service) AreFriends(ctx context.Context, a, b uuid.UUID) (bool, error) {

@@ -305,3 +305,89 @@ func TestFriendshipRoutesRequireAuth(t *testing.T) {
 		})
 	}
 }
+
+// TestSolicitudesEnviadasSeListanYSeCancelan cubre el caso que motivo la
+// pantalla: una solicitud mandada al handle equivocado. Sin poder verla ni
+// cancelarla el par queda trabado, porque una segunda solicitud choca con el
+// indice unico sobre el par.
+func TestSolicitudesEnviadasSeListanYSeCancelan(t *testing.T) {
+	h := newHarness(t)
+
+	quienEnvia := h.register("emisor")
+	quienRecibe := h.register("receptor")
+
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusCreated).decode(&created)
+
+	// Para quien la envio aparece en enviadas, con el perfil del destinatario.
+	var sent struct {
+		Requests []struct {
+			FriendshipID uuid.UUID `json:"friendship_id"`
+			UserID       uuid.UUID `json:"user_id"`
+			Username     string    `json:"username"`
+		} `json:"requests"`
+	}
+	h.do(http.MethodGet, "/friendships/requests/sent", nil, withToken(quienEnvia.AccessToken)).
+		expectStatus(http.StatusOK).decode(&sent)
+
+	if len(sent.Requests) != 1 || sent.Requests[0].UserID != quienRecibe.ID {
+		t.Fatalf("enviadas = %+v, se esperaba una hacia el receptor", sent.Requests)
+	}
+	if sent.Requests[0].Username != quienRecibe.Username {
+		t.Errorf("username = %q, tiene que ser el del destinatario", sent.Requests[0].Username)
+	}
+
+	// Y no aparece en las enviadas del otro: el destinatario la ve como
+	// recibida, no como propia.
+	var sentDelOtro struct {
+		Requests []map[string]any `json:"requests"`
+	}
+	h.do(http.MethodGet, "/friendships/requests/sent", nil, withToken(quienRecibe.AccessToken)).
+		expectStatus(http.StatusOK).decode(&sentDelOtro)
+	if len(sentDelOtro.Requests) != 0 {
+		t.Errorf("enviadas del receptor = %+v, se esperaba ninguna", sentDelOtro.Requests)
+	}
+
+	// Cancelar es la misma ruta que rechazar, desde el lado de quien la envio.
+	h.do(http.MethodPost, "/friendships/"+created.ID.String()+"/reject", nil,
+		withToken(quienEnvia.AccessToken)).expectStatus(http.StatusNoContent)
+
+	h.do(http.MethodGet, "/friendships/requests/sent", nil, withToken(quienEnvia.AccessToken)).
+		expectStatus(http.StatusOK).decode(&sent)
+	if len(sent.Requests) != 0 {
+		t.Errorf("enviadas despues de cancelar = %+v", sent.Requests)
+	}
+
+	// Y la fila se borro, no quedo en otro estado: el par tiene que poder
+	// volver a intentarlo.
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusCreated)
+}
+
+func TestSolicitudesEnviadasNoIncluyenLasAceptadas(t *testing.T) {
+	h := newHarness(t)
+
+	quienEnvia := h.register("emisor")
+	quienRecibe := h.register("receptor")
+	h.befriend(quienEnvia, quienRecibe)
+
+	// Ya son amigos: la fila sigue existiendo pero en 'accepted', y una
+	// pantalla de pendientes que la mostrara ofreceria cancelar una amistad
+	// creyendo que cancela una solicitud.
+	var sent struct {
+		Requests []map[string]any `json:"requests"`
+	}
+	h.do(http.MethodGet, "/friendships/requests/sent", nil, withToken(quienEnvia.AccessToken)).
+		expectStatus(http.StatusOK).decode(&sent)
+
+	if len(sent.Requests) != 0 {
+		t.Errorf("enviadas = %+v, una amistad aceptada ya no es una solicitud", sent.Requests)
+	}
+}

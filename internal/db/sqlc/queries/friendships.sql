@@ -60,3 +60,19 @@ JOIN users u ON u.id = f.requester_id
 WHERE f.addressee_id = sqlc.arg('addressee_id')
   AND f.status = 'pending'
 ORDER BY f.created_at DESC;
+
+-- name: ListPendingRequestsSent :many
+-- El espejo de ListPendingRequestsReceived: las que este usuario envio y nadie
+-- respondio todavia. El perfil que se devuelve es el del destinatario, porque
+-- es a quien hay que mostrar en pantalla.
+SELECT f.id         AS friendship_id,
+       f.created_at AS requested_at,
+       u.id         AS user_id,
+       u.username,
+       u.display_name,
+       u.avatar_url
+FROM friendships f
+JOIN users u ON u.id = f.addressee_id
+WHERE f.requester_id = sqlc.arg('requester_id')
+  AND f.status = 'pending'
+ORDER BY f.created_at DESC;

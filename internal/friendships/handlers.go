@@ -27,6 +27,7 @@ func (h *Handler) Routes() chi.Router {
 	r.Get("/", h.list)
 	r.Post("/requests", h.sendRequest)
 	r.Get("/requests/pending", h.pendingReceived)
+	r.Get("/requests/sent", h.pendingSent)
 	r.Post("/{id}/accept", h.accept)
 	r.Post("/{id}/reject", h.reject)
 	r.Delete("/{id}", h.remove)
@@ -53,6 +54,23 @@ func (h *Handler) sendRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, r, http.StatusCreated, friendship)
+}
+
+// pendingSent lista las solicitudes que el usuario envio y siguen sin
+// responder. Se cancelan con la misma ruta que las rechaza.
+func (h *Handler) pendingSent(w http.ResponseWriter, r *http.Request) {
+	userID, err := auth.MustUserID(r.Context())
+	if err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+
+	requests, err := h.svc.PendingSent(r.Context(), userID)
+	if err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	httpx.JSON(w, r, http.StatusOK, map[string]any{"requests": requests})
 }
 
 func (h *Handler) accept(w http.ResponseWriter, r *http.Request) {
