@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,8 +29,14 @@ import (
 // muerto para ejercitar la limpieza.
 type fakeSender struct {
 	mu   sync.Mutex
-	sent []string
+	sent []sentNotification
 	dead map[string]bool
+}
+
+// sentNotification es un envio que el enviador falso vio pasar.
+type sentNotification struct {
+	Token        string
+	Notification push.Notification
 }
 
 func newFakeSender(dead ...string) *fakeSender {
@@ -40,25 +47,65 @@ func newFakeSender(dead ...string) *fakeSender {
 	return s
 }
 
-func (s *fakeSender) Send(_ context.Context, token string, _ push.Notification) error {
+func (s *fakeSender) Send(_ context.Context, token string, n push.Notification) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dead[token] {
 		return push.ErrTokenGone
 	}
-	s.sent = append(s.sent, token)
+	s.sent = append(s.sent, sentNotification{Token: token, Notification: n})
 	return nil
+}
+
+func (s *fakeSender) markDead(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dead[token] = true
 }
 
 func (s *fakeSender) tokens() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := append([]string(nil), s.sent...)
+	out := make([]string, 0, len(s.sent))
+	for _, sent := range s.sent {
+		out = append(out, sent.Token)
+	}
 	sort.Strings(out)
 	return out
 }
 
-// pushService arma el servicio contra la misma BD que el harness.
+func (s *fakeSender) notifications() []sentNotification {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]sentNotification(nil), s.sent...)
+}
+
+// waitForSends espera a que lleguen `want` envios.
+//
+// Los avisos que dispara un handler salen en una goroutine —el request de quien
+// mando la solicitud no puede esperar a Google— asi que mirar el enviador justo
+// despues del HTTP seria una carrera con el fan-out.
+func (s *fakeSender) waitForSends(t *testing.T, want int) []sentNotification {
+	t.Helper()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := s.notifications()
+		if len(got) >= want {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("se esperaban %d envios y llegaron %d", want, len(got))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// pushService arma un servicio contra la misma BD que el harness.
+//
+// Se usa para los avisos de "esta escuchando", que en produccion los dispara
+// signaling: llamarlos directo los vuelve sincronicos y el test no depende de
+// cuando termina el fan-out.
 func (h *harness) pushService(sender push.Sender, cooldown time.Duration) *push.Service {
 	h.t.Helper()
 	return push.NewService(sqlc.New(h.pool), sender, cooldown)
@@ -341,4 +388,146 @@ func TestAvisoInternoNecesitaLaApiKey(t *testing.T) {
 		map[string]any{"host_id": host.ID, "username": host.Username, "title": "So What"},
 		withInternalKey(testInternalAPIKey),
 	).expectStatus(http.StatusAccepted)
+}
+
+// --- solicitudes de amistad ------------------------------------------------
+//
+// Estos si entran enteros por HTTP: el aviso lo dispara el propio handler de
+// core, asi que el enviador falso del harness ve lo que saldria de verdad.
+
+func TestSolicitudDeAmistadAvisaAlDestinatario(t *testing.T) {
+	h := newHarness(t)
+
+	quienEnvia := h.register("emisor")
+	quienRecibe := h.register("receptor")
+	h.registerDevice(quienRecibe, "token-receptor")
+	// El que envia tambien tiene telefono, para comprobar que no se avisa a si
+	// mismo: sabe perfectamente que acaba de mandar la solicitud.
+	h.registerDevice(quienEnvia, "token-emisor")
+
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusCreated)
+
+	sent := h.sender.waitForSends(t, 1)
+	if len(sent) != 1 {
+		t.Fatalf("envios = %d, se esperaba uno solo", len(sent))
+	}
+	if sent[0].Token != "token-receptor" {
+		t.Errorf("token = %q, el aviso tiene que ir al destinatario", sent[0].Token)
+	}
+
+	n := sent[0].Notification
+	if n.Data["type"] != "friend_request" {
+		t.Errorf("type = %q, la app descarta lo que no reconoce", n.Data["type"])
+	}
+	if n.Data["from_id"] != quienEnvia.ID.String() {
+		t.Errorf("from_id = %q, se esperaba %q", n.Data["from_id"], quienEnvia.ID)
+	}
+	if n.ChannelID != push.ChannelFriendRequests {
+		t.Errorf("canal = %q, las solicitudes van en su propio canal para poder "+
+			"apagarlas sin perder los avisos de musica", n.ChannelID)
+	}
+	if !strings.Contains(n.Body, "@"+quienEnvia.Username) {
+		t.Errorf("cuerpo = %q, tiene que nombrar el handle de quien solicita", n.Body)
+	}
+}
+
+func TestSolicitudRechazadaNoAvisa(t *testing.T) {
+	h := newHarness(t)
+
+	quienEnvia := h.register("emisor")
+	quienRecibe := h.register("receptor")
+	h.registerDevice(quienRecibe, "token-receptor")
+
+	// Una solicitud a si mismo y una a un usuario inexistente: las dos se
+	// rechazan antes de guardar nada, y avisar de algo que no ocurrio seria
+	// peor que no avisar.
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienEnvia.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusBadRequest)
+
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": uuid.New()},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusNotFound)
+
+	// Y la repetida, que el indice unico corta con un 409.
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusCreated)
+	h.sender.waitForSends(t, 1)
+
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusConflict)
+
+	// Margen para que un segundo aviso indebido tuviera tiempo de salir.
+	time.Sleep(200 * time.Millisecond)
+	if got := h.sender.tokens(); len(got) != 1 {
+		t.Errorf("envios = %v, la solicitud repetida no puede avisar de nuevo", got)
+	}
+}
+
+func TestSolicitudDeAmistadSinTelefonoNoRompe(t *testing.T) {
+	h := newHarness(t)
+
+	quienEnvia := h.register("emisor")
+	quienRecibe := h.register("receptor")
+
+	// Nadie registro un dispositivo: la solicitud tiene que guardarse igual.
+	// El aviso es un extra, no parte de la operacion.
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusCreated)
+
+	var pending struct {
+		Requests []struct {
+			UserID uuid.UUID `json:"user_id"`
+		} `json:"requests"`
+	}
+	h.do(http.MethodGet, "/friendships/requests/pending", nil, withToken(quienRecibe.AccessToken)).
+		expectStatus(http.StatusOK).decode(&pending)
+
+	if len(pending.Requests) != 1 || pending.Requests[0].UserID != quienEnvia.ID {
+		t.Errorf("pendientes = %+v, la solicitud tenia que quedar guardada", pending.Requests)
+	}
+}
+
+func TestSolicitudDeAmistadBorraElTokenMuerto(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	quienEnvia := h.register("emisor")
+	quienRecibe := h.register("receptor")
+	h.registerDevice(quienRecibe, "token-desinstalado")
+	h.sender.markDead("token-desinstalado")
+
+	h.do(http.MethodPost, "/friendships/requests",
+		map[string]any{"addressee_id": quienRecibe.ID},
+		withToken(quienEnvia.AccessToken),
+	).expectStatus(http.StatusCreated)
+
+	// La limpieza corre en la goroutine del fan-out, asi que se espera a que la
+	// fila desaparezca en vez de mirar una sola vez.
+	q := sqlc.New(h.pool)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		remaining, err := q.ListDeviceTokensForUsers(ctx, []uuid.UUID{quienRecibe.ID})
+		if err != nil {
+			t.Fatalf("ListDeviceTokensForUsers: %v", err)
+		}
+		if len(remaining) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("el token muerto sigue ahi: %v", remaining)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

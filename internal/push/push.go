@@ -386,5 +386,95 @@ func buildNotification(in LiveInput) Notification {
 		// apilarse. Si alguien pone tres canciones seguidas, su amigo termina
 		// con una sola linea en la barra y no con tres.
 		CollapseKey: "friend_live:" + in.HostID.String(),
+		ChannelID:   ChannelFriendsLive,
 	}
+}
+
+// FriendRequestSent avisa a `addresseeID` que `requesterID` lo quiere agregar.
+//
+// Dispara y sigue, como revocation: la solicitud ya quedo guardada y es lo que
+// importa. Si el aviso no sale, el otro lo va a ver igual al abrir Amigos —
+// perder la notificacion no puede hacer fallar el request de quien la envio.
+func (s *Service) FriendRequestSent(requesterID, addresseeID uuid.UUID) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), fanoutTimeout)
+		defer cancel()
+
+		result, err := s.NotifyFriendRequest(ctx, requesterID, addresseeID)
+		if err != nil {
+			slog.Error("no se pudo avisar de una solicitud de amistad",
+				"de", requesterID, "para", addresseeID, "error", err)
+			return
+		}
+		slog.Info("aviso de solicitud de amistad enviado",
+			"de", requesterID, "para", addresseeID,
+			"dispositivos", result.Devices, "enviados", result.Sent,
+			"tokens_muertos", result.Dropped)
+	}()
+}
+
+// NotifyFriendRequest le manda a los dispositivos de `addresseeID` el aviso de
+// que tiene una solicitud nueva.
+//
+// Sin antirrebote, a diferencia de los avisos de "esta escuchando": una
+// solicitud es un acto deliberado de una persona y no algo que se repita solo
+// al reconectar, y el indice unico sobre el par ya impide mandar dos veces la
+// misma. Queda abierto el caso de quien cancela y vuelve a solicitar en bucle
+// para molestar; hoy no hay bloqueo de usuarios donde apoyarlo.
+//
+// Tampoco se consultan los silencios: son por host y para los avisos de musica.
+// Silenciar lo que alguien escucha no dice nada sobre querer enterarse de que
+// una persona nueva quiere agregarte.
+func (s *Service) NotifyFriendRequest(ctx context.Context, requesterID, addresseeID uuid.UUID) (Result, error) {
+	var result Result
+
+	requester, err := s.q.GetUserByID(ctx, requesterID)
+	if err != nil {
+		return result, httpx.ErrInternal.Wrap(err)
+	}
+
+	devices, err := s.q.ListDeviceTokensForUsers(ctx, []uuid.UUID{addresseeID})
+	if err != nil {
+		return result, httpx.ErrInternal.Wrap(err)
+	}
+	result.Recipients = 1
+	result.Devices = len(devices)
+	if len(devices) == 0 {
+		return result, nil
+	}
+
+	name := requester.Username
+	if requester.DisplayName != nil && strings.TrimSpace(*requester.DisplayName) != "" {
+		name = strings.TrimSpace(*requester.DisplayName)
+	}
+
+	notification := Notification{
+		Title: "New friend request",
+		// El @ y no el nombre a secas: el handle es lo unico que identifica sin
+		// ambiguedad, y es lo que hay que reconocer para aceptar a alguien.
+		Body: name + " (@" + requester.Username + ") wants to be friends",
+		Data: map[string]string{
+			"type":     "friend_request",
+			"from_id":  requesterID.String(),
+			"username": requester.Username,
+		},
+		// Por remitente: dos solicitudes distintas son dos avisos, pero un
+		// reintento del mismo no apila una segunda linea.
+		CollapseKey: "friend_request:" + requesterID.String(),
+		ChannelID:   ChannelFriendRequests,
+	}
+
+	sent, dead := s.send(ctx, devices, notification)
+	result.Sent = sent
+	result.Dropped = len(dead)
+
+	if len(dead) > 0 {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.q.DeleteDeviceTokensByToken(cleanupCtx, dead); err != nil {
+			slog.ErrorContext(ctx, "no se pudieron borrar los tokens muertos", "error", err)
+		}
+	}
+
+	return result, nil
 }

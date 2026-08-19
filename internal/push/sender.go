@@ -24,6 +24,11 @@ type Notification struct {
 	// CollapseKey junta los avisos que se pisan entre si. Dos del mismo host se
 	// reemplazan en vez de apilarse.
 	CollapseKey string
+	// ChannelID es el canal de Android al que va. Tiene que existir en la app o
+	// Android descarta la notificacion sin decir nada; son dos canales
+	// separados —lo que suena un amigo y las solicitudes— para que el usuario
+	// pueda apagar uno sin perder el otro.
+	ChannelID string
 }
 
 // Sender manda un aviso a un dispositivo.

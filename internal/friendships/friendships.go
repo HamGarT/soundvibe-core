@@ -27,13 +27,29 @@ const (
 	StatusBlocked  = "blocked"
 )
 
-type Service struct {
-	q       *sqlc.Queries
-	revoker revocation.Notifier
+// RequestNotifier avisa al destinatario de una solicitud de amistad.
+//
+// La interfaz se declara aca y no en push por la misma razon que
+// revocation.Notifier: este paquete define lo que necesita, y quien lo cumple
+// se elige al armar el servidor. Asi friendships no sabe que existe FCM, y push
+// no necesita saber que existen las amistades.
+//
+// No devuelve error a proposito: la solicitud ya se guardo cuando esto se
+// llama, y nada de lo que pase con el aviso puede cambiar esa respuesta.
+type RequestNotifier interface {
+	// FriendRequestSent no debe bloquear: corre dentro del request de quien
+	// envio la solicitud.
+	FriendRequestSent(requesterID, addresseeID uuid.UUID)
 }
 
-func NewService(q *sqlc.Queries, revoker revocation.Notifier) *Service {
-	return &Service{q: q, revoker: revoker}
+type Service struct {
+	q        *sqlc.Queries
+	revoker  revocation.Notifier
+	notifier RequestNotifier
+}
+
+func NewService(q *sqlc.Queries, revoker revocation.Notifier, notifier RequestNotifier) *Service {
+	return &Service{q: q, revoker: revoker, notifier: notifier}
 }
 
 // Friendship es la vista de una relacion tal como se devuelve al cliente.
@@ -123,6 +139,11 @@ func (s *Service) SendRequest(ctx context.Context, requesterID uuid.UUID, in Cre
 		}
 		return Friendship{}, httpx.ErrInternal.Wrap(err)
 	}
+
+	// Despues del INSERT y no antes: solo se avisa de una solicitud que
+	// realmente quedo guardada.
+	s.notifier.FriendRequestSent(requesterID, in.AddresseeID)
+
 	return toFriendship(created), nil
 }
 

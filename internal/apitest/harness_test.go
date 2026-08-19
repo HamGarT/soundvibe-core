@@ -98,6 +98,9 @@ type harness struct {
 	t         *testing.T
 	server    *httptest.Server
 	signaling *fakeSignaling
+	// sender es el enviador de avisos push del servidor, falso, para poder ver
+	// a quien se le habria mandado.
+	sender *fakeSender
 	// pool es la misma BD contra la que corre el servidor. Se guarda —en vez de
 	// que cada test la pida por su cuenta— porque testutil.Pool trunca las
 	// tablas al devolverla, y pedirla dos veces borraria lo que el harness ya
@@ -138,10 +141,11 @@ func newHarnessWithSignalingURL(t *testing.T, signalingURL string) *harness {
 		AuthRateLimitBurst:     100000,
 	}
 
-	server := httptest.NewServer(httpserver.New(cfg, pool))
+	sender := newFakeSender()
+	server := httptest.NewServer(httpserver.NewWithPushSender(cfg, pool, sender))
 	t.Cleanup(server.Close)
 
-	return &harness{t: t, server: server, pool: pool}
+	return &harness{t: t, server: server, pool: pool, sender: sender}
 }
 
 // configWithSecret arma una config de JWT con otro secreto de firma, para

@@ -25,6 +25,15 @@ import (
 
 // New arma el handler HTTP completo del servicio.
 func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
+	return NewWithPushSender(cfg, pool, newPushSender(cfg))
+}
+
+// NewWithPushSender es New con el enviador de avisos elegido desde afuera.
+//
+// Existe para los tests: el enviador real habla con Google, y sin poder
+// cambiarlo la unica forma de probar a quien se le avisa seria mirar el log.
+// La produccion entra siempre por New.
+func NewWithPushSender(cfg config.Config, pool *pgxpool.Pool, sender push.Sender) http.Handler {
 	q := sqlc.New(pool)
 	tokens := auth.NewTokenManager(cfg.JWT)
 	authMiddleware := tokens.Middleware
@@ -45,11 +54,13 @@ func New(cfg config.Config, pool *pgxpool.Pool) http.Handler {
 		auth.NewRateLimiter(cfg.AuthRateLimitPerMinute, cfg.AuthRateLimitBurst),
 		authMiddleware,
 	)
+	pushService := push.NewService(q, sender, cfg.LiveNoticeCooldown)
+
 	usersHandler := users.NewHandler(users.NewService(q, revoker), authMiddleware)
-	friendshipsHandler := friendships.NewHandler(friendships.NewService(q, revoker), authMiddleware)
+	friendshipsHandler := friendships.NewHandler(
+		friendships.NewService(q, revoker, pushService), authMiddleware)
 	permissionsHandler := permissions.NewHandler(permissions.NewService(q, revoker), authMiddleware)
-	pushHandler := push.NewHandler(
-		push.NewService(q, newPushSender(cfg), cfg.LiveNoticeCooldown), authMiddleware)
+	pushHandler := push.NewHandler(pushService, authMiddleware)
 
 	r := chi.NewRouter()
 

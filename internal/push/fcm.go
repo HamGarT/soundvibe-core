@@ -60,9 +60,16 @@ const tokenSkew = 60 * time.Second
 // a sintonizar algo que termino hace horas es peor que ninguna.
 const messageTTL = "1800s"
 
-// AndroidChannelID tiene que coincidir con el canal que crea la app; si no
-// coincide, Android 8+ descarta la notificacion en silencio.
-const AndroidChannelID = "friends_live"
+// Canales de Android. Tienen que coincidir con los que crea la app: si no
+// coinciden, Android 8+ descarta la notificacion en silencio.
+//
+// Dos y no uno porque son dos cosas distintas de apagar. Quien no quiere que le
+// avisen cada vez que un amigo pone musica igual quiere enterarse de que
+// alguien lo agrego, y con un solo canal esa eleccion no existe.
+const (
+	ChannelFriendsLive    = "friends_live"
+	ChannelFriendRequests = "friend_requests"
+)
 
 // serviceAccount es lo que interesa del JSON que descarga la consola de
 // Firebase. El archivo trae mas campos; se ignoran.
@@ -203,7 +210,7 @@ func (f *FCM) Send(ctx context.Context, token string, n Notification) error {
 		TTL:         messageTTL,
 		CollapseKey: n.CollapseKey,
 		Notification: fcmAndroidNotifica{
-			ChannelID: AndroidChannelID,
+			ChannelID: channelOrDefault(n.ChannelID),
 			// El tag hace que un aviso nuevo del mismo host reemplace al
 			// anterior en la barra, igual que collapse_key hace en el camino.
 			Tag:   n.CollapseKey,
@@ -237,6 +244,15 @@ func (f *FCM) Send(ctx context.Context, token string, n Notification) error {
 		return nil
 	}
 	return f.classify(resp)
+}
+
+// channelOrDefault evita mandar un channel_id vacio, que en Android se
+// resuelve al canal por defecto del manifest y termina en el lugar equivocado.
+func channelOrDefault(channel string) string {
+	if channel == "" {
+		return ChannelFriendsLive
+	}
+	return channel
 }
 
 // classify traduce el error de FCM a algo que el servicio pueda accionar.
